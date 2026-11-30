@@ -143,6 +143,7 @@ drift check only reports whether the next merge would pass; it never pushes.
 | Date | Upstream commit | Result | Notes |
 |---|---|---|---|
 | 2026-11-23 | `b935f93f` (master, 2026-11-23) | fork point | `sgnl` created at this commit |
+| 2026-12-06 | `77bb74a33` (#13985, cherry-picked alone with `-x`) | `v4.40.0-sgnl.16` | Escaped templated documents (portal and OpenAPI index with `html/template`, every placeholder of `web/index.html` and `web/.env.production` piped through `html`, `Cache-Control: no-store`), `form-action 'self'` in the default and development CSP, and validated forwarded headers (`X-Forwarded-Proto` only `http`/`https`/`ws`/`wss`, `X-Forwarded-Host` by the `net/http` host rules, `X-Original-URL` absolute without userinfo; 400 or a path-only root URL otherwise; the issuer host checked too). Conflicts resolved to the fork's pre-#13800 shapes: the CSP keeps its `%s` nonce and gets no `${OIDC_CLIENT_LOGO_URIS}` placeholder, `.env.production` gets no `VITE_CSRF_COOKIE_NAME` (both come with the next merge), and upstream's `internal/server/template_devworkflow_test.go`, which the fork doesn't have yet, is left out. The SAML response and OpenID Connect form post pages set their own CSP, so `form-action 'self'` doesn't reach their cross-site form posts. The next merge of `master` brings the commit again, already applied |
 
 ## Verified facts
 

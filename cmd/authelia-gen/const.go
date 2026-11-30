@@ -169,6 +169,7 @@ var (
 		{Name: "style-src", Value: "'self' 'nonce-%s'"},
 		{Name: "frame-ancestors", Value: codeCSPNone},
 		{Name: "base-uri", Value: codeCSPSelf},
+		{Name: "form-action", Value: codeCSPSelf},
 	}
 
 	codeCSPValuesProduction = []CSPValue{
