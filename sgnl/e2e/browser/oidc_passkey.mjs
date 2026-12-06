@@ -5,8 +5,9 @@
 // OpenID Connect in a real browser with a password and a passkey, since the portal cookie is host only and always
 // strict (upstream #13800): an app's authorization request arrives from another site, so it has to work through the
 // portal. A public client with a loopback redirect (an MCP client such as Claude Code) logs in with consent and gets
-// tokens; another app is then signed in to without a password, also with prompt=none; and a denied consent goes back
-// to the client with access_denied. Run by run.sh.
+// tokens; another app is then signed in to without a password, also with prompt=none, both from the address bar and
+// from a link on another site (whose request carries no portal cookie); and a denied consent goes back to the client
+// with access_denied. Run by run.sh.
 import { chromium, request } from 'playwright-core';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -70,6 +71,25 @@ await c.route(LOOPBACK + '**', (route) => route.fulfill({ status: 200, contentTy
 // Navigates to an authorization request; a navigation which ends at the app host fails, which is expected.
 const navigate = (url) => p.goto(url).catch(() => {});
 
+// Navigates to an authorization request from a page of another site, as an app does: the strict portal cookie isn't
+// sent with it. Records whether the authorization request carried the portal cookie.
+let carried = null;
+p.on('request', (req) => {
+  if (req.url().includes('/api/oidc/authorization?') && carried === null) carried = /(^|;\s*)__Host-Http-authelia_session=/.test(req.headers().cookie || '');
+});
+// A page of another site (another registrable domain than the portal's example.com), answered in the browser.
+const ELSEWHERE = 'https://elsewhere.example.org/';
+let elsewhereLink = '';
+await c.route(ELSEWHERE + '**', (route) => route.fulfill({ status: 200, contentType: 'text/html',
+  body: `<a id="go" href="${elsewhereLink.replace(/&/g, '&amp;')}">go</a>` }));
+async function crossSite(url) {
+  carried = null;
+  elsewhereLink = url;
+  await p.waitForTimeout(500);
+  await navigate(ELSEWHERE);
+  await p.click('#go').catch(() => {});
+}
+
 let prompted = { password: false, consent: false };
 
 // Follows the portal until a client callback is reached: the password when asked, the remember-device question, and
@@ -116,7 +136,7 @@ const tokens = cb?.searchParams.get('code') ? await (await api.post('/realms/tes
   redirect_uri: LOOPBACK, client_id: 'loopback-app', code_verifier: r.verifier } })).json() : {};
 check('login: the code is exchanged for an access token and a refresh token', tokens.access_token && tokens.refresh_token, JSON.stringify(tokens).slice(0, 200));
 
-// 2. Another app while logged in: a code without a password (its consent is implicit).
+// 2. Another app while logged in, typed into the address bar (same site): a code without a password.
 r = authorize('sso-app', APP);
 prompted = { password: false, consent: false };
 await p.waitForTimeout(500);
@@ -125,7 +145,25 @@ await navigate(r.url);
 cb = await untilCallback(true, 20000);
 check('single sign-on: another app gets a code without the password', cb?.searchParams.get('code') && !prompted.password, `${cb} password asked: ${prompted.password} ${p.url()}`);
 
-// 3. prompt=none while logged in.
+// 3. The same from a link on another site, as an app sends the user: the strict portal cookie isn't sent, the request
+//    goes through the portal, which finds the session, and the app still gets a code without a password.
+r = authorize('sso-app', APP);
+prompted = { password: false, consent: false };
+await crossSite(r.url);
+cb = await untilCallback(true, 20000);
+console.log(`     (the cross-site authorization request carried the portal cookie: ${carried})`);
+check('single sign-on from another site: a code without the password, through the portal', carried === false && cb?.searchParams.get('code') && !prompted.password, `${cb} carried: ${carried} ${p.url()}`);
+
+// 4. prompt=none from another site: the request carries no portal cookie, and the session is still found through the
+//    portal, so a logged in user gets a code silently.
+r = authorize('sso-app', APP, { prompt: 'none' });
+prompted = { password: false, consent: false };
+await crossSite(r.url);
+cb = await untilCallback(true, 20000);
+console.log(`     (prompt=none from another site: ${cb ? (cb.searchParams.get('error') || 'code') : 'no callback'}; cookie carried: ${carried})`);
+check('prompt=none from another site: a logged in user gets a code silently', carried === false && cb?.searchParams.get('code') && !prompted.password, `${cb} carried: ${carried} ${p.url()}`);
+
+// 5. prompt=none typed into the address bar (same site) while logged in.
 r = authorize('sso-app', APP, { prompt: 'none' });
 prompted = { password: false, consent: false };
 await p.waitForTimeout(500);
@@ -134,7 +172,7 @@ await navigate(r.url);
 cb = await untilCallback(true, 20000);
 check('prompt=none: a logged in user gets a code silently', cb?.searchParams.get('code') && !prompted.password, `${cb} ${p.url()}`);
 
-// 4. A denied consent goes back to the registered client with access_denied.
+// 6. A denied consent goes back to the registered client with access_denied.
 r = authorize('loopback-app', LOOPBACK, { prompt: 'consent' });
 prompted = { password: false, consent: false };
 await p.waitForTimeout(500);
