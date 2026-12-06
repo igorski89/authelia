@@ -180,8 +180,14 @@ check('login: aud has the resource and the gateway (from the rule)', set(token_c
 check('login: the claims policy of the rule applies', token_claims.get('preferred_username') == 'cimduser' and token_claims.get('groups') == ['sgnl_users'], token_claims)
 check('cache: a second login doesn\'t fetch the document again', fetches.count('/claude.json') == fetched_before and fetched_before >= 1, fetches)
 
-st, _, body = Client().req('GET', '/api/oidc/userinfo', None, {'Authorization': f'Bearer {token}'})
+# A token which names no resource is for the issuer, and userinfo resolves the document client again for it.
+unbound, _, _ = authorize(CLAUDE)
+st, _, body = Client().req('GET', '/api/oidc/userinfo', None, {'Authorization': f"Bearer {(unbound or {}).get('access_token', '')}"})
 check('userinfo accepts the token of the document client', st == 200, f'{st} {body[:120]}')
+
+# A token bound to another resource (RFC 8707), here the gateway, isn't accepted at userinfo (the library since v0.4.6).
+st, _, body = Client().req('GET', '/api/oidc/userinfo', None, {'Authorization': f'Bearer {token}'})
+check('userinfo refuses a token bound to the gateway', st == 401 and 'invalid_token' in body, f'{st} {body[:120]}')
 
 # The token exchange, which only the rule permits.
 st, body = exchange(token)
@@ -244,7 +250,9 @@ _, headers, _ = par_user.req('GET', '/api/oidc/authorization?' + urllib.parse.ur
 check('PAR: the pushed request of a document client is used at the authorization endpoint', 'flow_id=' in headers.get('Location', '') or 'code=' in headers.get('Location', ''), headers.get('Location', ''))
 
 # A logout ends the tokens of the document client, like those of a registered client.
-second, _, _ = authorize(CLAUDE, resource=MCP_RESOURCE)
+second, _, _ = authorize(CLAUDE)
+st, _, _ = Client().req('GET', '/api/oidc/userinfo', None, {'Authorization': f"Bearer {second['access_token']}"})
+check('before the logout: userinfo accepts the token', st == 200, st)
 api.req('POST', '/api/admin/users/cimduser/logout', None, A)
 st, _, _ = Client().req('GET', '/api/oidc/userinfo', None, {'Authorization': f"Bearer {second['access_token']}"})
 check('after a logout: userinfo refuses the token', st == 401, st)
