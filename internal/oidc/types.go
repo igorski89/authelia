@@ -81,6 +81,7 @@ type RegisteredClient struct {
 	ClientSecret         *ClientSecretDigest
 	RotatedClientSecrets []*ClientSecretDigest
 	SectorIdentifierURI  *url.URL
+	LogoURI              *url.URL
 	Public               bool
 	ApplicationType      string
 
@@ -150,9 +151,6 @@ type RegisteredClient struct {
 	IntrospectionEndpointAuthMethod     string
 	IntrospectionEndpointAuthSigningAlg string
 
-	PushedAuthorizationRequestEndpointAuthMethod     string
-	PushedAuthorizationRequestEndpointAuthSigningAlg string
-
 	RefreshFlowIgnoreOriginalGrantedScopes  bool
 	AllowMultipleAuthenticationMethods      bool
 	ClientCredentialsFlowAllowImplicitScope bool
@@ -195,6 +193,7 @@ type Client interface {
 	RefreshFlowScopeClient
 
 	GetName() (name string)
+	GetLogoURI() (logo *url.URL)
 	GetSectorIdentifierURI() (sector string)
 
 	GetClaimsStrategy() (strategy ClaimsStrategy)
@@ -241,7 +240,7 @@ type Client interface {
 
 	ValidateResponseModePolicy(r oauthelia2.AuthorizeRequester) (err error)
 
-	GetConsentResponseBody(session RequesterFormSession, form url.Values, authTime time.Time, disablePreConf bool) (body ConsentGetResponseBody)
+	GetConsentResponseBody(session RequesterFormSession, form url.Values, authTime, now time.Time, disablePreConf bool) (body ConsentGetResponseBody)
 	GetConsentPolicy() ClientConsentPolicy
 	IsAuthenticationLevelSufficient(level authentication.Level, subject authorization.Subject) (sufficient bool)
 	GetAuthorizationPolicyRequiredLevel(subject authorization.Subject) (level authorization.Level)
@@ -335,6 +334,7 @@ type UserDetailer interface {
 type ConsentGetResponseBody struct {
 	ClientID          string   `json:"client_id"`
 	ClientDescription string   `json:"client_description"`
+	ClientLogoURI     string   `json:"client_logo_uri,omitempty"`
 	Scopes            []string `json:"scopes"`
 	Audience          []string `json:"audience"`
 	Resource          []string `json:"resource"`
@@ -359,7 +359,6 @@ type ConsentPostRequestBody struct {
 	PreConfigure bool     `json:"pre_configure"`
 	Claims       []string `json:"claims"`
 	SubFlow      *string  `json:"subflow"`
-	UserCode     *string  `json:"user_code"`
 }
 
 // ConsentPostResponseBody schema of the response body of the consent POST endpoint.

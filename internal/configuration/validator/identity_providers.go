@@ -368,6 +368,8 @@ func validateOIDCIssuer(config *schema.IdentityProvidersOpenIDConnect, validator
 }
 
 func validateOIDDIssuerSigningAlgsDiscovery(config *schema.IdentityProvidersOpenIDConnect, validator *schema.StructValidator) {
+	alg := config.DiscoverySignedResponseAlg
+
 	config.DiscoverySignedResponseAlg, config.DiscoverySignedResponseKeyID = validateOIDCAlgKIDDefault(config, config.DiscoverySignedResponseAlg, config.DiscoverySignedResponseKeyID, schema.DefaultOpenIDConnectConfiguration.DiscoverySignedResponseAlg)
 
 	switch config.DiscoverySignedResponseKeyID {
@@ -383,8 +385,8 @@ func validateOIDDIssuerSigningAlgsDiscovery(config *schema.IdentityProvidersOpen
 	default:
 		if !utils.IsStringInSlice(config.DiscoverySignedResponseKeyID, config.Discovery.ResponseObjectSigningKeyIDs) {
 			validator.Push(fmt.Errorf(errFmtOIDCProviderInvalidValue, attrOIDCDiscoSigKID, utils.StringJoinOr(config.Discovery.ResponseObjectSigningKeyIDs), config.DiscoverySignedResponseKeyID))
-		} else {
-			config.DiscoverySignedResponseAlg = getResponseObjectAlgFromKID(config, config.DiscoverySignedResponseKeyID, config.DiscoverySignedResponseAlg)
+		} else if config.DiscoverySignedResponseAlg = getResponseObjectAlgFromKID(config, config.DiscoverySignedResponseKeyID, config.DiscoverySignedResponseAlg); alg != "" && alg != config.DiscoverySignedResponseAlg {
+			validator.Push(fmt.Errorf(errFmtOIDCProviderSigAlgKeyIDMismatch, attrOIDCDiscoSigAlg, config.DiscoverySignedResponseAlg, attrOIDCDiscoSigKID, config.DiscoverySignedResponseKeyID, alg))
 		}
 	}
 
@@ -734,6 +736,7 @@ func validateOIDCClients(ctx *ValidateCtx, config *schema.IdentityProvidersOpenI
 	)
 
 	ctx.cacheSectorIdentifierURIs = map[string][]string{}
+	ctx.cacheLogoURIProbes = map[string]error{}
 
 	errDeprecatedFunc := func() { errDeprecated = true }
 
@@ -777,6 +780,7 @@ func validateOIDCClients(ctx *ValidateCtx, config *schema.IdentityProvidersOpenI
 	}
 
 	ctx.cacheSectorIdentifierURIs = nil
+	ctx.cacheLogoURIProbes = nil
 }
 
 //nolint:gocyclo
@@ -861,6 +865,7 @@ func validateOIDCClient(ctx *ValidateCtx, c int, config *schema.IdentityProvider
 
 	validateOIDCClientScopes(c, config, validator, ccg, errDeprecatedFunc)
 	validateOIDCClientResponseTypes(c, config, validator, setDefaults, errDeprecatedFunc)
+	validateOIDCClientScopesOfflineAccess(c, config, validator, errDeprecatedFunc)
 	validateOIDCClientResponseModes(c, config, validator, setDefaults, errDeprecatedFunc)
 	validateOIDCClientGrantTypes(c, config, validator, setDefaults, errDeprecatedFunc)
 	validateOIDCClientTokenExchange(c, config, validator)
@@ -877,7 +882,11 @@ func validateOIDCClient(ctx *ValidateCtx, c int, config *schema.IdentityProvider
 
 	validateOIDCClientSectorIdentifier(ctx, c, config, validator, errDeprecatedFunc)
 
+	validateOIDCClientLogoURI(ctx, c, config, validator)
+
 	validateOIDCClientPublicKeys(c, config, validator)
+	validateOIDCClientRequestObjectSigningAlg(c, config, validator)
+	validateOIDCClientEncryptionKeys(c, config, validator)
 	validateOIDCClientRequireSignedRequestObject(c, config, validator)
 
 	validateOIDCClientAssertionJWTValidationHeader(c, config, validator)
@@ -894,30 +903,19 @@ func validateOIDCClient(ctx *ValidateCtx, c int, config *schema.IdentityProvider
 	config.Clients[c].TokenEndpointAuthMethod = method
 	config.Clients[c].TokenEndpointAuthSigningAlg = alg
 
-	method, alg, econfidential, epublic = validateOIDCClientEndpointAuth(c, config, attrOIDCRevocationAuthMethod, config.Clients[c].RevocationEndpointAuthMethod, attrOIDCRevocationAuthSigningAlg, config.Clients[c].RevocationEndpointAuthSigningAlg, validator)
+	inherit := isOIDCClientEndpointAuthInheritable(c, config)
+
+	econfidential, epublic = validateOIDCClientEndpointAuthOrInherit(c, config, inherit, attrOIDCRevocationAuthMethod, &config.Clients[c].RevocationEndpointAuthMethod, attrOIDCRevocationAuthSigningAlg, &config.Clients[c].RevocationEndpointAuthSigningAlg, validator)
 	confidential = boolApply(confidential, econfidential)
 	public = boolApply(public, epublic)
 
-	config.Clients[c].RevocationEndpointAuthMethod = method
-	config.Clients[c].RevocationEndpointAuthSigningAlg = alg
-
-	method, alg, econfidential, epublic = validateOIDCClientEndpointAuth(c, config, attrOIDCIntrospectionAuthMethod, config.Clients[c].IntrospectionEndpointAuthMethod, attrOIDCIntrospectionAuthSigningAlg, config.Clients[c].IntrospectionEndpointAuthSigningAlg, validator)
-	confidential = boolApply(confidential, econfidential)
-	public = boolApply(public, epublic)
-
-	config.Clients[c].IntrospectionEndpointAuthMethod = method
-	config.Clients[c].IntrospectionEndpointAuthSigningAlg = alg
-
-	method, alg, econfidential, epublic = validateOIDCClientEndpointAuth(c, config, attrOIDCPARAuthMethod, config.Clients[c].PushedAuthorizationRequestEndpointAuthMethod, attrOIDCPARAuthSigningAlg, config.Clients[c].PushedAuthorizationRequestAuthSigningAlg, validator)
+	econfidential, epublic = validateOIDCClientEndpointAuthOrInherit(c, config, inherit, attrOIDCIntrospectionAuthMethod, &config.Clients[c].IntrospectionEndpointAuthMethod, attrOIDCIntrospectionAuthSigningAlg, &config.Clients[c].IntrospectionEndpointAuthSigningAlg, validator)
 	confidential = boolApply(confidential, econfidential)
 	public = boolApply(public, epublic)
 
 	if config.Clients[c].Discovery.ClientSecretPlainText && !config.Clients[c].Discovery.RequestObjectSymmetricSigEncAlg && !config.Clients[c].Discovery.ResponseObjectSymmetricSigEncAlg {
 		validator.PushWarning(fmt.Errorf(errFmtOIDCClientInvalidSecretPlainText, config.Clients[c].ID))
 	}
-
-	config.Clients[c].PushedAuthorizationRequestEndpointAuthMethod = method
-	config.Clients[c].PushedAuthorizationRequestAuthSigningAlg = alg
 
 	if confidential {
 		validator.Push(fmt.Errorf(errFmtOIDCClientInvalidSecret, config.Clients[c].ID))
@@ -926,6 +924,37 @@ func validateOIDCClient(ctx *ValidateCtx, c int, config *schema.IdentityProvider
 	if public {
 		validator.Push(fmt.Errorf(errFmtOIDCClientPublicInvalidSecret, config.Clients[c].ID))
 	}
+}
+
+func isOIDCClientEndpointAuthInheritable(c int, config *schema.IdentityProvidersOpenIDConnect) bool {
+	switch config.Clients[c].TokenEndpointAuthMethod {
+	case oidc.ClientAuthMethodPrivateKeyJWT:
+		return true
+	case oidc.ClientAuthMethodNone:
+		return !config.Clients[c].Public && isOIDCClientImplicitFlowOnly(c, config)
+	default:
+		return false
+	}
+}
+
+func validateOIDCClientEndpointAuthOrInherit(c int, config *schema.IdentityProvidersOpenIDConnect, inherit bool, keyMethod string, method *string, keyAlg string, alg *string, validator *schema.StructValidator) (secretConfidential, secretPublic bool) {
+	if inherit && *method == "" {
+		*method = config.Clients[c].TokenEndpointAuthMethod
+
+		if *alg == "" {
+			*alg = config.Clients[c].TokenEndpointAuthSigningAlg
+
+			return false, false
+		}
+	}
+
+	*method, *alg, secretConfidential, secretPublic = validateOIDCClientEndpointAuth(c, config, keyMethod, *method, keyAlg, *alg, validator)
+
+	return secretConfidential, secretPublic
+}
+
+func isOIDCClientImplicitFlowOnly(c int, config *schema.IdentityProvidersOpenIDConnect) bool {
+	return len(config.Clients[c].ResponseTypes) != 0 && utils.IsStringSliceContainsAll(config.Clients[c].ResponseTypes, validOIDCClientResponseTypesImplicitFlow)
 }
 
 func validateOIDCClientAssertionJWTValidationHeader(c int, config *schema.IdentityProvidersOpenIDConnect, validator *schema.StructValidator) {
@@ -1046,8 +1075,21 @@ func validateOIDCClientJSONWebKeysList(c int, config *schema.IdentityProvidersOp
 			}
 		case *ecdsa.PublicKey:
 			checkEqualKey = true
+		case ed25519.PublicKey:
+			if config.Clients[c].JSONWebKeys[i].Use == oidc.KeyUseEncryption {
+				validator.Push(fmt.Errorf(errFmtOIDCClientPublicKeysEncKeyNotRSAOrECDSA, config.Clients[c].ID, i+1, config.Clients[c].JSONWebKeys[i].KeyID, key))
+			} else {
+				checkEqualKey = true
+			}
 		default:
-			validator.Push(fmt.Errorf(errFmtOIDCClientPublicKeysKeyNotRSAOrECDSA, config.Clients[c].ID, i+1, config.Clients[c].JSONWebKeys[i].KeyID, key))
+			switch _, mldsa := oidc.SigningAlgFromMLDSAKey(key); {
+			case !mldsa || !(&jose.JSONWebKey{Key: key}).IsPublic():
+				validator.Push(fmt.Errorf(errFmtOIDCClientPublicKeysKeyNotSupported, config.Clients[c].ID, i+1, config.Clients[c].JSONWebKeys[i].KeyID, key))
+			case config.Clients[c].JSONWebKeys[i].Use == oidc.KeyUseEncryption:
+				validator.Push(fmt.Errorf(errFmtOIDCClientPublicKeysEncKeyNotRSAOrECDSA, config.Clients[c].ID, i+1, config.Clients[c].JSONWebKeys[i].KeyID, key))
+			default:
+				checkEqualKey = true
+			}
 		}
 
 		if checkEqualKey {
@@ -1066,12 +1108,31 @@ func validateOIDCClientJSONWebKeysList(c int, config *schema.IdentityProvidersOp
 			}
 		}
 	}
+}
 
-	if config.Clients[c].RequestObjectSigningAlg != "" && config.Clients[c].JSONWebKeysURI == nil && !utils.IsStringInSlice(config.Clients[c].RequestObjectSigningAlg, config.Clients[c].Discovery.RequestObjectSigningAlgs) {
+func validateOIDCClientRequestObjectSigningAlg(c int, config *schema.IdentityProvidersOpenIDConnect, validator *schema.StructValidator) {
+	alg := config.Clients[c].RequestObjectSigningAlg
+
+	switch {
+	case alg == "", alg == oidc.SigningAlgNone:
+		return
+	case utils.IsStringInSlice(alg, validOIDCClientTokenEndpointAuthSigAlgsClientSecretJWT):
+		config.Clients[c].Discovery.RequestObjectSymmetricSigEncAlg = true
+
+		if !config.Clients[c].Discovery.ClientSecretPlainText {
+			validator.Push(fmt.Errorf(errFmtOIDCClientInvalidSecretNotPlainText, config.Clients[c].ID, attrOIDCRequestObjectSigningAlg, alg))
+		}
+	case !utils.IsStringInSlice(alg, validOIDCIssuerJWKSigningAlgs):
+		validator.Push(fmt.Errorf(errFmtOIDCClientInvalidValue, config.Clients[c].ID, attrOIDCRequestObjectSigningAlg, utils.StringJoinOr(append(append([]string{oidc.SigningAlgNone}, validOIDCClientTokenEndpointAuthSigAlgsClientSecretJWT...), validOIDCIssuerJWKSigningAlgs...)), alg))
+	case config.Clients[c].JSONWebKeysURI != nil:
+		break
+	case len(config.Clients[c].JSONWebKeys) == 0:
+		validator.Push(fmt.Errorf(errFmtOIDCClientRequestObjectSigningAlgNoKeys, config.Clients[c].ID, alg))
+	case !utils.IsStringInSlice(alg, config.Clients[c].Discovery.RequestObjectSigningAlgs):
 		validator.Push(fmt.Errorf(errFmtOIDCClientPublicKeysROSAMissingAlgorithm, config.Clients[c].ID, utils.StringJoinOr(config.Clients[c].Discovery.RequestObjectSigningAlgs)))
 	}
 
-	if config.Clients[c].RequestObjectSigningAlg == oidc.SigningAlgEdDSA {
+	if alg == oidc.SigningAlgEdDSA {
 		validator.PushWarning(fmt.Errorf(errFmtOIDCClientSigAlgDeprecated, config.Clients[c].ID, attrOIDCRequestObjectSigningAlg, oidc.SigningAlgEdDSA, oidc.SigningAlgEd25519))
 	}
 }
@@ -1086,6 +1147,14 @@ func validateOIDCClientJSONWebKeysListKeyUseAlg(c, i int, props *JWKProperties, 
 		validator.Push(fmt.Errorf(errFmtOIDCClientPublicKeysInvalidOptionOneOf, config.Clients[c].ID, i+1, config.Clients[c].JSONWebKeys[i].KeyID, attrOIDCKeyUse, utils.StringJoinOr([]string{oidc.KeyUseSignature, oidc.KeyUseEncryption}), config.Clients[c].JSONWebKeys[i].Use))
 	}
 
+	if config.Clients[c].JSONWebKeys[i].Use == oidc.KeyUseEncryption {
+		validateOIDCClientJSONWebKeysListKeyEncAlg(c, i, props, config, validator)
+	} else {
+		validateOIDCClientJSONWebKeysListKeySigAlg(c, i, props, config, validator)
+	}
+}
+
+func validateOIDCClientJSONWebKeysListKeySigAlg(c, i int, props *JWKProperties, config *schema.IdentityProvidersOpenIDConnect, validator *schema.StructValidator) {
 	switch {
 	case config.Clients[c].JSONWebKeys[i].Algorithm == "":
 		config.Clients[c].JSONWebKeys[i].Algorithm = props.Algorithm
@@ -1093,6 +1162,8 @@ func validateOIDCClientJSONWebKeysListKeyUseAlg(c, i int, props *JWKProperties, 
 		break
 	default:
 		validator.Push(fmt.Errorf(errFmtOIDCClientPublicKeysInvalidOptionOneOf, config.Clients[c].ID, i+1, config.Clients[c].JSONWebKeys[i].KeyID, attrOIDCAlgorithm, utils.StringJoinOr(validOIDCIssuerJWKSigningAlgs), config.Clients[c].JSONWebKeys[i].Algorithm))
+
+		return
 	}
 
 	if config.Clients[c].JSONWebKeys[i].Algorithm != "" {
@@ -1102,6 +1173,27 @@ func validateOIDCClientJSONWebKeysListKeyUseAlg(c, i int, props *JWKProperties, 
 		if config.Clients[c].JSONWebKeys[i].Algorithm == oidc.SigningAlgEdDSA {
 			validator.PushWarning(fmt.Errorf(errFmtOIDCClientSigAlgDeprecated, config.Clients[c].ID, attrOIDCAlgorithm, oidc.SigningAlgEdDSA, oidc.SigningAlgEd25519))
 		}
+	}
+}
+
+func validateOIDCClientJSONWebKeysListKeyEncAlg(c, i int, props *JWKProperties, config *schema.IdentityProvidersOpenIDConnect, validator *schema.StructValidator) {
+	switch {
+	case config.Clients[c].JSONWebKeys[i].Algorithm == "":
+		config.Clients[c].JSONWebKeys[i].Algorithm = props.Algorithm
+	case utils.IsStringInSlice(config.Clients[c].JSONWebKeys[i].Algorithm, validOIDCClientJWKPublicKeyEncryptionAlgs):
+		break
+	default:
+		validator.Push(fmt.Errorf(errFmtOIDCClientPublicKeysInvalidOptionOneOf, config.Clients[c].ID, i+1, config.Clients[c].JSONWebKeys[i].KeyID, attrOIDCAlgorithm, utils.StringJoinOr(validOIDCClientJWKPublicKeyEncryptionAlgs), config.Clients[c].JSONWebKeys[i].Algorithm))
+
+		return
+	}
+
+	if config.Clients[c].JSONWebKeys[i].Algorithm == "" {
+		return
+	}
+
+	if err := jwkEncryptionAlgSupportsKey(config.Clients[c].JSONWebKeys[i].Algorithm, config.Clients[c].JSONWebKeys[i].Key); err != nil {
+		validator.Push(fmt.Errorf(errFmtOIDCClientPublicKeysNotUsable, config.Clients[c].ID, i+1, config.Clients[c].JSONWebKeys[i].KeyID, err))
 	}
 }
 
@@ -1118,31 +1210,33 @@ func validateOIDCClientSectorIdentifier(ctx *ValidateCtx, c int, config *schema.
 
 	valid := true
 
+	redacted := config.Clients[c].SectorIdentifierURI.Redacted()
+
 	if !config.Clients[c].SectorIdentifierURI.IsAbs() {
 		errDeprecatedFunc()
-		validator.PushWarning(fmt.Errorf(errFmtOIDCClientInvalidSectorIdentifierAbsolute, config.Clients[c].ID, config.Clients[c].SectorIdentifierURI.String()))
+		validator.PushWarning(fmt.Errorf(errFmtOIDCClientInvalidSectorIdentifierAbsolute, config.Clients[c].ID, redacted))
 
 		valid = false
 	} else if config.Clients[c].SectorIdentifierURI.Scheme != schemeHTTPS {
-		validator.Push(fmt.Errorf(errFmtOIDCClientInvalidSectorIdentifierScheme, config.Clients[c].ID, config.Clients[c].SectorIdentifierURI.String(), config.Clients[c].SectorIdentifierURI.Scheme))
+		validator.Push(fmt.Errorf(errFmtOIDCClientInvalidSectorIdentifierScheme, config.Clients[c].ID, redacted, config.Clients[c].SectorIdentifierURI.Scheme))
 
 		valid = false
 	}
 
 	if config.Clients[c].SectorIdentifierURI.Fragment != "" {
 		errDeprecatedFunc()
-		validator.Push(fmt.Errorf(errFmtOIDCClientInvalidSectorIdentifier, config.Clients[c].ID, config.Clients[c].SectorIdentifierURI.String(), "fragment", "fragment", config.Clients[c].SectorIdentifierURI.Fragment))
+		validator.Push(fmt.Errorf(errFmtOIDCClientInvalidSectorIdentifier, config.Clients[c].ID, redacted, "fragment", "fragment", config.Clients[c].SectorIdentifierURI.Fragment))
 
 		valid = false
 	}
 
 	if config.Clients[c].SectorIdentifierURI.User != nil {
 		if config.Clients[c].SectorIdentifierURI.User.Username() != "" {
-			validator.Push(fmt.Errorf(errFmtOIDCClientInvalidSectorIdentifier, config.Clients[c].ID, config.Clients[c].SectorIdentifierURI.String(), "username", "username", config.Clients[c].SectorIdentifierURI.User.Username()))
+			validator.Push(fmt.Errorf(errFmtOIDCClientInvalidSectorIdentifier, config.Clients[c].ID, redacted, "username", "username", config.Clients[c].SectorIdentifierURI.User.Username()))
 		}
 
-		if password, set := config.Clients[c].SectorIdentifierURI.User.Password(); set {
-			validator.Push(fmt.Errorf(errFmtOIDCClientInvalidSectorIdentifier, config.Clients[c].ID, config.Clients[c].SectorIdentifierURI.String(), "password", "password", password))
+		if _, set := config.Clients[c].SectorIdentifierURI.User.Password(); set {
+			validator.Push(fmt.Errorf(errFmtOIDCClientInvalidSectorIdentifierPassword, config.Clients[c].ID, redacted))
 		}
 
 		valid = false
@@ -1150,7 +1244,62 @@ func validateOIDCClientSectorIdentifier(ctx *ValidateCtx, c int, config *schema.
 
 	if valid {
 		if err := oidc.ValidateSectorIdentifierURI(ctx, ctx.cacheSectorIdentifierURIs, config.Clients[c].SectorIdentifierURI, config.Clients[c].RedirectURIs); err != nil {
-			validator.Push(fmt.Errorf(errFmtOIDCClientInvalidSectorIdentifierRedirect, config.Clients[c].ID, config.Clients[c].SectorIdentifierURI.String(), err))
+			validator.Push(fmt.Errorf(errFmtOIDCClientInvalidSectorIdentifierRedirect, config.Clients[c].ID, redacted, err))
+		}
+	}
+}
+
+func validateOIDCClientLogoURI(ctx *ValidateCtx, c int, config *schema.IdentityProvidersOpenIDConnect, validator *schema.StructValidator) {
+	if config.Clients[c].LogoURI == nil {
+		return
+	}
+
+	if config.Clients[c].LogoURI.String() == "" {
+		config.Clients[c].LogoURI = nil
+
+		return
+	}
+
+	valid := true
+
+	switch {
+	case !config.Clients[c].LogoURI.IsAbs():
+		validator.Push(fmt.Errorf(errFmtOIDCClientInvalidLogoURIAbsolute, config.Clients[c].ID, config.Clients[c].LogoURI.String()))
+
+		valid = false
+	case config.Clients[c].LogoURI.Scheme != schemeHTTPS:
+		validator.Push(fmt.Errorf(errFmtOIDCClientInvalidLogoURIScheme, config.Clients[c].ID, config.Clients[c].LogoURI.String(), config.Clients[c].LogoURI.Scheme))
+
+		valid = false
+	case config.Clients[c].LogoURI.Hostname() == "":
+		validator.Push(fmt.Errorf(errFmtOIDCClientInvalidLogoURIHost, config.Clients[c].ID, config.Clients[c].LogoURI.String()))
+
+		valid = false
+	}
+
+	redacted := config.Clients[c].LogoURI.Redacted()
+
+	if config.Clients[c].LogoURI.Fragment != "" {
+		validator.Push(fmt.Errorf(errFmtOIDCClientInvalidLogoURI, config.Clients[c].ID, redacted, "fragment", "fragment", config.Clients[c].LogoURI.Fragment))
+
+		valid = false
+	}
+
+	if config.Clients[c].LogoURI.User != nil {
+		if config.Clients[c].LogoURI.User.Username() != "" {
+			validator.Push(fmt.Errorf(errFmtOIDCClientInvalidLogoURI, config.Clients[c].ID, redacted, "username", "username", config.Clients[c].LogoURI.User.Username()))
+		}
+
+		if _, set := config.Clients[c].LogoURI.User.Password(); set {
+			validator.Push(fmt.Errorf(errFmtOIDCClientInvalidLogoURI, config.Clients[c].ID, redacted, "password", "password", "<redacted>"))
+		}
+
+		valid = false
+	}
+
+	if valid {
+		if err := oidc.ValidateLogoURIIsImage(ctx, ctx.cacheLogoURIProbes, config.Clients[c].LogoURI); err != nil {
+			validator.PushWarning(fmt.Errorf(errFmtOIDCClientLogoURINotImage, config.Clients[c].ID, config.Clients[c].LogoURI.String(), err))
 		}
 	}
 }
@@ -1180,7 +1329,6 @@ func validateOIDCClientConsentMode(c int, config *schema.IdentityProvidersOpenID
 	validateOIDCClientConsentImplicitOfflineAccess(c, config, validator)
 }
 
-//nolint:gocyclo
 func validateOIDCClientScopes(c int, config *schema.IdentityProvidersOpenIDConnect, validator *schema.StructValidator, ccg bool, errDeprecatedFunc func()) {
 	if len(config.Clients[c].Scopes) == 0 && !ccg {
 		config.Clients[c].Scopes = schema.DefaultOpenIDConnectClientConfiguration.Scopes
@@ -1234,7 +1382,9 @@ func validateOIDCClientScopes(c int, config *schema.IdentityProvidersOpenIDConne
 			}
 		}
 	}
+}
 
+func validateOIDCClientScopesOfflineAccess(c int, config *schema.IdentityProvidersOpenIDConnect, validator *schema.StructValidator, errDeprecatedFunc func()) {
 	if utils.IsStringSliceContainsAny([]string{oidc.ScopeOfflineAccess, oidc.ScopeOffline}, config.Clients[c].Scopes) &&
 		!utils.IsStringSliceContainsAny(validOIDCClientResponseTypesRefreshToken, config.Clients[c].ResponseTypes) {
 		errDeprecatedFunc()
@@ -1974,7 +2124,7 @@ func validateOIDCClientIntrospectionAudience(c int, config *schema.IdentityProvi
 
 //nolint:gocyclo
 func validateOIDCClientEndpointAuth(c int, config *schema.IdentityProvidersOpenIDConnect, keyMethod, valueMethod, keyAlg, valueAlg string, validator *schema.StructValidator) (method, alg string, secretConfidential, secretPublic bool) {
-	implicit := len(config.Clients[c].ResponseTypes) != 0 && utils.IsStringSliceContainsAll(config.Clients[c].ResponseTypes, validOIDCClientResponseTypesImplicitFlow)
+	implicit := isOIDCClientImplicitFlowOnly(c, config)
 
 	if config.Clients[c].Secret.Valid() {
 		config.Clients[c].Discovery.ClientSecretPlainText = config.Clients[c].Secret.IsPlainText()
@@ -2052,7 +2202,7 @@ func validateOIDCClientEndpointAuthClientSecretJWT(c int, config *schema.Identit
 func validateOIDCClientEndpointAuthPublicKeyJWT(c int, config *schema.IdentityProvidersOpenIDConnect, keyMethod, valueMethod, keyAlg, valueAlg string, validator *schema.StructValidator) {
 	switch {
 	case valueAlg == "":
-		validator.Push(fmt.Errorf(errFmtOIDCClientInvalidTokenEndpointAuthSigAlgMissingPrivateKeyJWT, config.Clients[c].ID))
+		validator.Push(fmt.Errorf(errFmtOIDCClientInvalidEndpointAuthSigAlgMissingPrivateKeyJWT, config.Clients[c].ID, keyAlg, keyMethod))
 	case !utils.IsStringInSlice(valueAlg, validOIDCIssuerJWKSigningAlgs):
 		validator.Push(fmt.Errorf(errFmtOIDCClientInvalidEndpointAuthSigAlg, config.Clients[c].ID, keyAlg, utils.StringJoinOr(validOIDCIssuerJWKSigningAlgs), keyMethod, valueMethod))
 	}
@@ -2062,10 +2212,13 @@ func validateOIDCClientEndpointAuthPublicKeyJWT(c int, config *schema.IdentityPr
 	}
 
 	if config.Clients[c].JSONWebKeysURI == nil {
-		if len(config.Clients[c].JSONWebKeys) == 0 {
-			validator.Push(fmt.Errorf(errFmtOIDCClientInvalidPublicKeysPrivateKeyJWT, config.Clients[c].ID))
-		} else if len(config.Clients[c].Discovery.RequestObjectSigningAlgs) != 0 && !utils.IsStringInSlice(valueAlg, config.Clients[c].Discovery.RequestObjectSigningAlgs) {
-			validator.Push(fmt.Errorf(errFmtOIDCClientInvalidTokenEndpointAuthSigAlgReg, config.Clients[c].ID, utils.StringJoinOr(config.Clients[c].Discovery.RequestObjectSigningAlgs), valueMethod))
+		switch {
+		case len(config.Clients[c].JSONWebKeys) == 0:
+			validator.Push(fmt.Errorf(errFmtOIDCClientInvalidPublicKeysPrivateKeyJWT, config.Clients[c].ID, keyMethod))
+		case len(config.Clients[c].Discovery.RequestObjectSigningAlgs) == 0:
+			validator.Push(fmt.Errorf(errFmtOIDCClientInvalidPublicKeysPrivateKeyJWTNoSigKeys, config.Clients[c].ID, keyMethod))
+		case valueAlg != "" && !utils.IsStringInSlice(valueAlg, config.Clients[c].Discovery.RequestObjectSigningAlgs):
+			validator.Push(fmt.Errorf(errFmtOIDCClientInvalidEndpointAuthSigAlgReg, config.Clients[c].ID, keyAlg, utils.StringJoinOr(config.Clients[c].Discovery.RequestObjectSigningAlgs), keyMethod, valueMethod))
 		}
 	}
 }
@@ -2148,15 +2301,29 @@ func validateOIDDClientSigningAlg(c int, config *schema.IdentityProvidersOpenIDC
 			}
 		}
 	default:
-		if !utils.IsStringInSlice(outKID, config.Discovery.ResponseObjectSigningKeyIDs) {
-			validator.Push(fmt.Errorf(errFmtOIDCClientInvalidValue,
-				config.Clients[c].ID, fmt.Sprintf("%s_signed_response_key_id", attribute), utils.StringJoinOr(config.Discovery.ResponseObjectSigningKeyIDs), outKID))
-		} else {
-			outAlg = getResponseObjectAlgFromKID(config, outKID, outAlg)
-		}
+		outAlg = validateOIDDClientSigningAlgKeyID(c, config, alg, outAlg, outKID, attribute, validator)
 	}
 
 	return
+}
+
+func validateOIDDClientSigningAlgKeyID(c int, config *schema.IdentityProvidersOpenIDConnect, alg, outAlg, kid, attribute string, validator *schema.StructValidator) string {
+	keyKID := fmt.Sprintf("%s_signed_response_key_id", attribute)
+
+	if !utils.IsStringInSlice(kid, config.Discovery.ResponseObjectSigningKeyIDs) {
+		validator.Push(fmt.Errorf(errFmtOIDCClientInvalidValue,
+			config.Clients[c].ID, keyKID, utils.StringJoinOr(config.Discovery.ResponseObjectSigningKeyIDs), kid))
+
+		return outAlg
+	}
+
+	outAlg = getResponseObjectAlgFromKID(config, kid, outAlg)
+
+	if alg != "" && alg != outAlg {
+		validator.Push(fmt.Errorf(errFmtOIDCClientSigAlgKeyIDMismatch, config.Clients[c].ID, fmt.Sprintf("%s_signed_response_alg", attribute), outAlg, keyKID, kid, alg))
+	}
+
+	return outAlg
 }
 
 func validateOIDDClientEncryptionAlgs(c int, config *schema.IdentityProvidersOpenIDConnect, validator *schema.StructValidator) {
@@ -2169,6 +2336,48 @@ func validateOIDDClientEncryptionAlgs(c int, config *schema.IdentityProvidersOpe
 	config.Clients[c].AccessTokenEncryptedResponseEnc = validateOIDDClientEncryptionAlg(c, config, config.Clients[c].AccessTokenEncryptedResponseAlg, config.Clients[c].AccessTokenSignedResponseAlg, config.Clients[c].AccessTokenEncryptedResponseEnc, config.Clients[c].AccessTokenEncryptedResponseKeyID, attrOIDCAccessTokenPrefix, validator)
 	config.Clients[c].UserinfoEncryptedResponseEnc = validateOIDDClientEncryptionAlg(c, config, config.Clients[c].UserinfoEncryptedResponseAlg, config.Clients[c].UserinfoSignedResponseAlg, config.Clients[c].UserinfoEncryptedResponseEnc, config.Clients[c].UserinfoEncryptedResponseKeyID, attrOIDCUserinfoPrefix, validator)
 	config.Clients[c].IntrospectionEncryptedResponseEnc = validateOIDDClientEncryptionAlg(c, config, config.Clients[c].IntrospectionEncryptedResponseAlg, config.Clients[c].IntrospectionSignedResponseAlg, config.Clients[c].IntrospectionEncryptedResponseEnc, config.Clients[c].IntrospectionEncryptedResponseKeyID, attrOIDCIntrospectionPrefix, validator)
+}
+
+func validateOIDCClientEncryptionKeys(c int, config *schema.IdentityProvidersOpenIDConnect, validator *schema.StructValidator) {
+	if config.Clients[c].JSONWebKeysURI != nil || len(config.Clients[c].JSONWebKeys) == 0 {
+		return
+	}
+
+	values := []struct {
+		attribute, alg, kid string
+	}{
+		{attrOIDCAuthorizationPrefix, config.Clients[c].AuthorizationEncryptedResponseAlg, config.Clients[c].AuthorizationEncryptedResponseKeyID},
+		{attrOIDCIDTokenPrefix, config.Clients[c].IDTokenEncryptedResponseAlg, config.Clients[c].IDTokenEncryptedResponseKeyID},
+		{attrOIDCAccessTokenPrefix, config.Clients[c].AccessTokenEncryptedResponseAlg, config.Clients[c].AccessTokenEncryptedResponseKeyID},
+		{attrOIDCUserinfoPrefix, config.Clients[c].UserinfoEncryptedResponseAlg, config.Clients[c].UserinfoEncryptedResponseKeyID},
+		{attrOIDCIntrospectionPrefix, config.Clients[c].IntrospectionEncryptedResponseAlg, config.Clients[c].IntrospectionEncryptedResponseKeyID},
+	}
+
+	for _, value := range values {
+		if jwt.IsNoneAlg(value.alg) || jwt.IsEncryptedJWTClientSecretAlgStr(value.alg) || !utils.IsStringInSlice(value.alg, validOIDCClientJWKPublicKeyEncryptionAlgs) {
+			continue
+		}
+
+		if validateOIDCClientEncryptionKeysHasKey(c, config, value.alg, value.kid) {
+			continue
+		}
+
+		if value.kid == "" {
+			validator.Push(fmt.Errorf(errFmtOIDCClientEncryptionKeyMissing, config.Clients[c].ID, value.attribute, value.alg, value.alg))
+		} else {
+			validator.Push(fmt.Errorf(errFmtOIDCClientEncryptionKeyMissingKeyID, config.Clients[c].ID, value.attribute, value.alg, value.alg, value.kid))
+		}
+	}
+}
+
+func validateOIDCClientEncryptionKeysHasKey(c int, config *schema.IdentityProvidersOpenIDConnect, alg, kid string) bool {
+	for _, jwk := range config.Clients[c].JSONWebKeys {
+		if jwk.Use == oidc.KeyUseEncryption && jwk.Algorithm == alg && (kid == "" || jwk.KeyID == kid) {
+			return true
+		}
+	}
+
+	return false
 }
 
 func validateOIDDClientEncryptionAlg(c int, config *schema.IdentityProvidersOpenIDConnect, alg, sigAlg, enc, kid, attribute string, validator *schema.StructValidator) (outEnc string) {
@@ -2188,8 +2397,12 @@ func validateOIDDClientEncryptionAlg(c int, config *schema.IdentityProvidersOpen
 			validator.Push(fmt.Errorf(errFmtOIDCClientRSA15NotEnabled, config.Clients[c].ID, key, alg))
 		}
 
-		if jwt.IsEncryptedJWTClientSecretAlgStr(alg) && !config.Clients[c].Discovery.ClientSecretPlainText {
-			validator.Push(fmt.Errorf(errFmtOIDCClientInvalidSecretNotPlainText, config.Clients[c].ID, key, alg))
+		if jwt.IsEncryptedJWTClientSecretAlgStr(alg) {
+			config.Clients[c].Discovery.ResponseObjectSymmetricSigEncAlg = true
+
+			if !config.Clients[c].Discovery.ClientSecretPlainText {
+				validator.Push(fmt.Errorf(errFmtOIDCClientInvalidSecretNotPlainText, config.Clients[c].ID, key, alg))
+			}
 		}
 
 		if !jwt.IsEncryptedJWTClientSecretAlgStr(alg) && config.Clients[c].JSONWebKeysURI == nil && len(config.Clients[c].JSONWebKeys) == 0 {

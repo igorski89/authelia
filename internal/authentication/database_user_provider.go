@@ -119,6 +119,12 @@ func (p *DatabaseUserProvider) GetDetailsExtendedCached(username string) (detail
 	return p.GetDetailsExtended(username)
 }
 
+// ClearExtraAttribute implements the UserProvider interface. Users in the database have no extra attributes, so the
+// attribute which requires a password change can never be set for one, and nothing is cleared.
+func (p *DatabaseUserProvider) ClearExtraAttribute(username string, attribute string) (err error) {
+	return fmt.Errorf("the database authentication backend has no extra attributes, so the '%s' attribute of the user '%s' can't be cleared", attribute, username)
+}
+
 // UpdatePassword updates the password of the given user.
 func (p *DatabaseUserProvider) UpdatePassword(username string, newPassword string) (err error) {
 	var user *model.AuthenticationUser

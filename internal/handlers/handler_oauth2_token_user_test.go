@@ -5,12 +5,14 @@
 package handlers
 
 import (
-	"errors"
+	"database/sql"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -18,220 +20,500 @@ import (
 	"github.com/valyala/fasthttp"
 	"go.uber.org/mock/gomock"
 
-	oauthelia2 "authelia.com/provider/oauth2"
-	"authelia.com/provider/oauth2/handler/openid"
-	fjwt "authelia.com/provider/oauth2/token/jwt"
-
 	"github.com/authelia/authelia/v4/internal/authentication"
 	"github.com/authelia/authelia/v4/internal/configuration/schema"
 	"github.com/authelia/authelia/v4/internal/mocks"
 	"github.com/authelia/authelia/v4/internal/model"
 	"github.com/authelia/authelia/v4/internal/oidc"
-	"github.com/authelia/authelia/v4/internal/storage"
 )
 
-func TestHandleOAuth2TokenUserPermitted(t *testing.T) {
-	subject := uuid.MustParse("058606a9-18ed-4dd5-a979-1a647f2ba62f")
-
+func TestOAuth2TokenPOSTRefreshUserState(t *testing.T) {
 	testCases := []struct {
 		name     string
-		grant    string
-		session  *oidc.Session
-		setup    func(mock *mocks.MockAutheliaCtx)
-		handled  bool
+		identity func() (*model.UserOpaqueIdentifier, error)
+		details  error
+		status   int
 		expected string
 	}{
 		{
-			"ShouldPermitActiveUser",
-			oidc.GrantTypeRefreshToken,
-			&oidc.Session{DefaultSession: &openid.DefaultSession{Subject: subject.String()}},
-			func(mock *mocks.MockAutheliaCtx) {
-				mock.StorageMock.EXPECT().LoadUserOpaqueIdentifier(gomock.Any(), subject).Return(&model.UserOpaqueIdentifier{Username: "john"}, nil)
-				mock.UserProviderMock.EXPECT().GetDetailsExtended("john").Return(&authentication.UserDetailsExtended{UserDetails: &authentication.UserDetails{Username: "john"}}, nil)
-			},
-			false,
+			"ShouldIssueTokensWhenUserActive",
+			nil,
+			nil,
+			http.StatusOK,
 			"",
 		},
 		{
-			"ShouldRefuseDisabledOrDeletedUser",
-			oidc.GrantTypeRefreshToken,
-			&oidc.Session{DefaultSession: &openid.DefaultSession{Subject: subject.String()}},
-			func(mock *mocks.MockAutheliaCtx) {
-				mock.StorageMock.EXPECT().LoadUserOpaqueIdentifier(gomock.Any(), subject).Return(&model.UserOpaqueIdentifier{Username: "john"}, nil)
-				mock.UserProviderMock.EXPECT().GetDetailsExtended("john").Return(nil, authentication.ErrUserNotFound)
-			},
-			true,
+			"ShouldRejectWhenUserDisabled",
+			nil,
+			authentication.ErrUserNotFound,
+			http.StatusBadRequest,
 			"invalid_grant",
 		},
 		{
-			"ShouldReportTransientErrorAsServerError",
-			oidc.GrantTypeAuthorizationCode,
-			&oidc.Session{DefaultSession: &openid.DefaultSession{Subject: subject.String()}},
-			func(mock *mocks.MockAutheliaCtx) {
-				mock.StorageMock.EXPECT().LoadUserOpaqueIdentifier(gomock.Any(), subject).Return(&model.UserOpaqueIdentifier{Username: "john"}, nil)
-				mock.UserProviderMock.EXPECT().GetDetailsExtended("john").Return(nil, errors.New("database is locked"))
+			"ShouldRejectWhenSubjectUnknown",
+			func() (*model.UserOpaqueIdentifier, error) {
+				return nil, nil
 			},
-			true,
+			nil,
+			http.StatusBadRequest,
+			"invalid_grant",
+		},
+		{
+			"ShouldFailWhenStorageFails",
+			func() (*model.UserOpaqueIdentifier, error) {
+				return nil, fmt.Errorf("error in db")
+			},
+			nil,
+			http.StatusInternalServerError,
 			"server_error",
 		},
 		{
-			"ShouldSkipClientCredentials",
-			oidc.GrantTypeClientCredentials,
-			&oidc.Session{ClientCredentials: true, DefaultSession: &openid.DefaultSession{Subject: "client"}},
+			"ShouldFailWhenUserProviderFails",
 			nil,
-			false,
-			"",
-		},
-		{
-			"ShouldSkipSessionWithoutSubject",
-			oidc.GrantTypeRefreshToken,
-			&oidc.Session{DefaultSession: &openid.DefaultSession{}},
-			nil,
-			false,
-			"",
+			fmt.Errorf("ldap unavailable"),
+			http.StatusInternalServerError,
+			"server_error",
 		},
 	}
 
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			mock := mocks.NewMockAutheliaCtx(t)
-			defer mock.Close()
+	for _, jwtProfile := range []bool{false, true} {
+		for _, tc := range testCases {
+			t.Run(fmt.Sprintf("%s/JWTProfile=%t", tc.name, jwtProfile), func(t *testing.T) {
+				mock := mocks.NewMockAutheliaCtxWithUserSession(t, newTestOIDCUserSession(1))
+				defer mock.Close()
 
-			setupTestOIDCProvider(t, mock, nil)
+				client := newTestOIDCAuthorizationCodeClient(t)
+				client.ConsentMode = "explicit"
+				client.GrantTypes = []string{oidc.GrantTypeAuthorizationCode, oidc.GrantTypeRefreshToken}
+				client.Scopes = []string{oidc.ScopeOpenID, oidc.ScopeProfile, oidc.ScopeOfflineAccess}
 
-			if tc.setup != nil {
-				tc.setup(mock)
-			}
+				if jwtProfile {
+					client.AccessTokenSignedResponseAlg = oidc.SigningAlgRSAUsingSHA256
+					client.AccessTokenSignedResponseKeyID = testOIDCKeyID
+				}
 
-			requester := &oauthelia2.AccessRequest{
-				GrantTypes: oauthelia2.Arguments{tc.grant},
-				Request:    oauthelia2.Request{ID: "request", Client: &oidc.RegisteredClient{ID: "test"}, Session: tc.session},
-			}
+				config := newTestOIDCConfig(t)
+				config.Clients = []schema.IdentityProvidersOpenIDConnectClient{client}
 
-			rw := httptest.NewRecorder()
+				setupTestOIDCProvider(t, mock, config)
+				setupTestOIDCSessionStore(t, mock)
 
-			handled := handleOAuth2TokenUserPermitted(mock.Ctx, rw, requester, &oidc.RegisteredClient{ID: "test"}, tc.session)
+				mock.StorageMock.EXPECT().
+					LoadOAuth2RefreshTokenSessionAccessSignature(gomock.Any(), gomock.Any()).
+					AnyTimes().
+					Return("", nil)
 
-			assert.Equal(t, tc.handled, handled)
+				identifier := model.UserOpaqueIdentifier{Service: "openid", Username: testUsername, Identifier: uuid.Must(uuid.NewRandom())}
 
-			if tc.handled {
-				assert.NotEqual(t, http.StatusOK, rw.Code)
-				assert.Contains(t, rw.Body.String(), `"error":"`+tc.expected+`"`)
-			}
-		})
+				var broken bool
+
+				mock.StorageMock.EXPECT().
+					LoadUserOpaqueIdentifierBySignature(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+					AnyTimes().
+					Return(&identifier, nil)
+
+				mock.StorageMock.EXPECT().
+					LoadUserOpaqueIdentifier(gomock.Any(), gomock.Any()).
+					AnyTimes().
+					DoAndReturn(func(_ any, _ uuid.UUID) (*model.UserOpaqueIdentifier, error) {
+						if broken && tc.identity != nil {
+							return tc.identity()
+						}
+
+						value := identifier
+
+						return &value, nil
+					})
+
+				details := newTestOIDCUserDetails()
+
+				mock.UserProviderMock.EXPECT().
+					GetDetails(testUsername).
+					AnyTimes().
+					Return(details, nil)
+
+				mock.UserProviderMock.EXPECT().
+					GetDetailsExtended(testUsername).
+					AnyTimes().
+					DoAndReturn(func(_ string) (*authentication.UserDetailsExtended, error) {
+						if broken && tc.details != nil {
+							return nil, tc.details
+						}
+
+						return &authentication.UserDetailsExtended{UserDetails: details}, nil
+					})
+
+				values := newTestOIDCAuthorizationValues()
+				values.Set(oidc.FormParameterScope, strings.Join([]string{oidc.ScopeOpenID, oidc.ScopeOfflineAccess}, " "))
+
+				consent := newTestOIDCConsentSession(t, mock, identifier.Identifier)
+				consent.Form = values.Encode()
+				consent.Authorized = true
+				consent.RequestedScopes = model.StringSlicePipeDelimited{oidc.ScopeOpenID, oidc.ScopeOfflineAccess}
+				consent.GrantedScopes = model.StringSlicePipeDelimited{oidc.ScopeOpenID, oidc.ScopeOfflineAccess}
+				consent.RespondedAt = sql.NullTime{Time: mock.Ctx.GetClock().Now(), Valid: true}
+
+				mock.StorageMock.EXPECT().
+					LoadOAuth2ConsentSessionByChallengeID(gomock.Any(), consent.ChallengeID).
+					AnyTimes().
+					Return(consent, nil)
+
+				mock.StorageMock.EXPECT().
+					SaveOAuth2ConsentSessionGranted(gomock.Any(), consent.ID).
+					AnyTimes().
+					Return(nil)
+
+				mock.Ctx.Request.SetRequestURI(testOIDCAuthorizationEndpoint + "?consent_id=" + consent.ChallengeID.String())
+
+				rwa, ra := newTestOAuth2Request(t, fasthttp.MethodGet, testOIDCAuthorizationEndpoint, values)
+
+				OAuth2AuthorizationGET(mock.Ctx, rwa, ra)
+
+				require.Equal(t, http.StatusSeeOther, rwa.Code)
+
+				location, err := url.Parse(rwa.Header().Get(fasthttp.HeaderLocation))
+
+				require.NoError(t, err)
+				require.Empty(t, location.Query().Get("error"), location.Query().Get("error_description"))
+
+				rwc, rc := newTestOAuth2Request(t, fasthttp.MethodPost, testOIDCTokenEndpoint, url.Values{
+					testOIDCFormParameterGrantType:    []string{oidc.GrantTypeAuthorizationCode},
+					oidc.FormParameterClientID:        []string{testOIDCAuthorizationCodeID},
+					testOIDCFormParameterClientSecret: []string{testOIDCClientSecretValue},
+					testOIDCFormParameterCode:         []string{location.Query().Get(testOIDCFormParameterCode)},
+					oidc.FormParameterRedirectURI:     []string{testOIDCRedirectURI},
+				})
+
+				OAuth2TokenPOST(mock.Ctx, rwc, rc)
+
+				require.Equal(t, http.StatusOK, rwc.Code)
+
+				refreshToken, ok := getTestOAuth2ErrorResponse(t, rwc)["refresh_token"].(string)
+
+				require.True(t, ok)
+
+				broken = true
+
+				refresh := func() *httptest.ResponseRecorder {
+					rw, r := newTestOAuth2Request(t, fasthttp.MethodPost, testOIDCTokenEndpoint, url.Values{
+						testOIDCFormParameterGrantType:    []string{oidc.GrantTypeRefreshToken},
+						oidc.FormParameterClientID:        []string{testOIDCAuthorizationCodeID},
+						testOIDCFormParameterClientSecret: []string{testOIDCClientSecretValue},
+						"refresh_token":                   []string{refreshToken},
+					})
+
+					OAuth2TokenPOST(mock.Ctx, rw, r)
+
+					return rw
+				}
+
+				rw := refresh()
+				response := getTestOAuth2ErrorResponse(t, rw)
+
+				assert.Equal(t, tc.status, rw.Code, response)
+
+				if tc.expected == "" {
+					assert.NotEmpty(t, response["access_token"])
+
+					return
+				}
+
+				assert.Equal(t, tc.expected, response["error"])
+				assert.NotContains(t, response, "access_token")
+				assert.NotContains(t, response, "id_token")
+
+				if tc.status == http.StatusInternalServerError {
+					broken = false
+
+					assert.Equal(t, http.StatusOK, refresh().Code, "a transient failure should not consume the refresh token")
+				}
+			})
+		}
 	}
 }
 
-func TestOpenIDConnectUserinfoRefusesUserNoLongerPermitted(t *testing.T) {
-	subject := uuid.MustParse("058606a9-18ed-4dd5-a979-1a647f2ba62f")
+func TestOAuth2TokenPOSTGrantAuthorizationPolicy(t *testing.T) {
+	_, lan, err := net.ParseCIDR("192.168.2.0/24")
 
-	mock := mocks.NewMockAutheliaCtx(t)
-	defer mock.Close()
-
-	setUpMockClock(mock)
-
-	config := newTestOIDCConfig(t)
-
-	client := newTestOIDCClientCredentialsClient(t)
-	client.ID = "user-client"
-	client.Scopes = []string{oidc.ScopeOpenID}
-	client.GrantTypes = []string{oidc.GrantTypeAuthorizationCode}
-
-	config.Clients = []schema.IdentityProvidersOpenIDConnectClient{client}
-
-	setupTestOIDCProvider(t, mock, config)
-	setupTestOIDCSessionStore(t, mock)
-
-	registered, err := mock.Ctx.Providers.OpenIDConnect.GetRegisteredClient(mock.Ctx, "user-client")
 	require.NoError(t, err)
 
-	now := mock.Ctx.Providers.Clock.Now()
+	const policyName = "token_policy"
 
-	session := &oidc.Session{
-		ClientID: "user-client",
-		DefaultSession: &openid.DefaultSession{
-			Headers: &fjwt.Headers{Extra: map[string]any{}},
-			Claims: &fjwt.IDTokenClaims{
-				Issuer:   "https://login.example.com:8080",
-				Subject:  subject.String(),
-				IssuedAt: fjwt.NewNumericDate(now),
-				Extra:    map[string]any{},
-			},
-			Subject:     subject.String(),
-			RequestedAt: now,
-		},
-	}
-
-	session.SetExpiresAt(oauthelia2.AccessToken, now.Add(time.Hour))
-
-	requester := &oauthelia2.AccessRequest{
-		GrantTypes: oauthelia2.Arguments{oidc.GrantTypeAuthorizationCode},
-		Request: oauthelia2.Request{
-			ID: "request-user", RequestedAt: now, Client: registered, Session: session, Form: url.Values{},
-			RequestedScope: oauthelia2.Arguments{oidc.ScopeOpenID}, GrantedScope: oauthelia2.Arguments{oidc.ScopeOpenID},
-		},
-	}
-
-	token, signature, err := mock.Ctx.Providers.OpenIDConnect.Strategy.Core.GenerateAccessToken(mock.Ctx, requester)
-	require.NoError(t, err)
-
-	oauthSession, err := model.NewOAuth2SessionFromRequest(signature, requester)
-	require.NoError(t, err)
-	require.NoError(t, mock.StorageMock.SaveOAuth2Session(mock.Ctx, storage.OAuth2SessionTypeAccessToken, *oauthSession))
-
-	mock.StorageMock.EXPECT().LoadUserOpaqueIdentifier(gomock.Any(), subject).Return(&model.UserOpaqueIdentifier{Username: "john"}, nil)
-	mock.UserProviderMock.EXPECT().GetDetailsExtended("john").Return(nil, authentication.ErrUserNotFound)
-
-	rw, r := newTestOAuth2Request(t, fasthttp.MethodGet, testOIDCUserinfoEndpoint, nil)
-
-	r.Header.Set(fasthttp.HeaderAuthorization, "Bearer "+token)
-
-	OpenIDConnectUserinfo(mock.Ctx, rw, r)
-
-	assert.Equal(t, http.StatusUnauthorized, rw.Code)
-	assert.Contains(t, rw.Body.String(), "no longer permitted to log in")
-	assert.NotContains(t, rw.Body.String(), subject.String())
-}
-
-func TestHandleOAuth2IntrospectionUserPermitted(t *testing.T) {
-	subject := uuid.MustParse("058606a9-18ed-4dd5-a979-1a647f2ba62f")
-
-	newResponse := func(session *oidc.Session) *oauthelia2.IntrospectionResponse {
-		return &oauthelia2.IntrospectionResponse{Active: true, AccessRequester: &oauthelia2.AccessRequest{Request: oauthelia2.Request{Session: session}}}
-	}
+	permissive := schema.IdentityProvidersOpenIDConnectPolicy{DefaultPolicy: "one_factor"}
 
 	testCases := []struct {
 		name     string
-		response *oauthelia2.IntrospectionResponse
-		err      error
-		active   bool
+		policy   schema.IdentityProvidersOpenIDConnectPolicy
+		status   int
+		expected string
 	}{
-		{"ShouldKeepActiveUser", newResponse(&oidc.Session{DefaultSession: &openid.DefaultSession{Subject: subject.String()}}), nil, true},
-		{"ShouldDeactivateUserNoLongerPermitted", newResponse(&oidc.Session{DefaultSession: &openid.DefaultSession{Subject: subject.String()}}), authentication.ErrUserNotFound, false},
-		{"ShouldKeepActiveOnTransientError", newResponse(&oidc.Session{DefaultSession: &openid.DefaultSession{Subject: subject.String()}}), errors.New("database is locked"), true},
-		{"ShouldSkipClientCredentials", newResponse(&oidc.Session{ClientCredentials: true, DefaultSession: &openid.DefaultSession{Subject: "client"}}), nil, true},
+		{
+			"ShouldIssueTokensWhenPolicyPermitsUser",
+			permissive,
+			http.StatusOK,
+			"",
+		},
+		{
+			"ShouldRejectWhenPolicyDeniesUserGroup",
+			schema.IdentityProvidersOpenIDConnectPolicy{
+				DefaultPolicy: "one_factor",
+				Rules:         []schema.IdentityProvidersOpenIDConnectPolicyRule{{Policy: "deny", Subjects: schema.AccessControlRuleSubjects{{"group:dev"}}}},
+			},
+			http.StatusBadRequest,
+			"invalid_grant",
+		},
+		{
+			"ShouldRejectWhenPolicyDeniesByDefault",
+			schema.IdentityProvidersOpenIDConnectPolicy{DefaultPolicy: "deny"},
+			http.StatusBadRequest,
+			"invalid_grant",
+		},
+		{
+			"ShouldRejectWhenPolicyRequiresHigherLevel",
+			schema.IdentityProvidersOpenIDConnectPolicy{DefaultPolicy: "two_factor"},
+			http.StatusBadRequest,
+			"invalid_grant",
+		},
+		{
+			"ShouldIssueTokensWhenPolicyDependsOnNetwork",
+			schema.IdentityProvidersOpenIDConnectPolicy{
+				DefaultPolicy: "deny",
+				Rules:         []schema.IdentityProvidersOpenIDConnectPolicyRule{{Policy: "one_factor", Networks: []*net.IPNet{lan}}},
+			},
+			http.StatusOK,
+			"",
+		},
 	}
 
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			mock := mocks.NewMockAutheliaCtx(t)
-			defer mock.Close()
+	grants := []struct {
+		name  string
+		setup func(t *testing.T, mock *mocks.MockAutheliaCtx, config func(policy schema.IdentityProvidersOpenIDConnectPolicy) *schema.IdentityProvidersOpenIDConnect) (exchange func() *httptest.ResponseRecorder)
+	}{
+		{oidc.GrantTypeAuthorizationCode, setupTestOAuth2TokenUserAuthorizationCode},
+		{oidc.GrantTypeRefreshToken, setupTestOAuth2TokenUserRefreshToken},
+		{oidc.GrantTypeDeviceCode, setupTestOAuth2TokenUserDeviceCode},
+	}
 
-			setupTestOIDCProvider(t, mock, nil)
+	for _, grant := range grants {
+		for _, tc := range testCases {
+			t.Run(fmt.Sprintf("%s/%s", tc.name, grant.name), func(t *testing.T) {
+				mock := mocks.NewMockAutheliaCtxWithUserSession(t, newTestOIDCUserSession(1))
+				defer mock.Close()
 
-			if !tc.response.GetAccessRequester().GetSession().(*oidc.Session).ClientCredentials {
-				mock.StorageMock.EXPECT().LoadUserOpaqueIdentifier(gomock.Any(), subject).Return(&model.UserOpaqueIdentifier{Username: "john"}, nil)
+				config := func(policy schema.IdentityProvidersOpenIDConnectPolicy) *schema.IdentityProvidersOpenIDConnect {
+					c := newTestOIDCConfig(t)
+					c.AuthorizationPolicies = map[string]schema.IdentityProvidersOpenIDConnectPolicy{policyName: policy}
 
-				if tc.err != nil {
-					mock.UserProviderMock.EXPECT().GetDetailsExtended("john").Return(nil, tc.err)
-				} else {
-					mock.UserProviderMock.EXPECT().GetDetailsExtended("john").Return(&authentication.UserDetailsExtended{UserDetails: &authentication.UserDetails{Username: "john"}}, nil)
+					return c
 				}
-			}
 
-			handleOAuth2IntrospectionUserPermitted(mock.Ctx, uuid.New(), tc.response)
+				exchange := grant.setup(t, mock, config)
 
-			assert.Equal(t, tc.active, tc.response.IsActive())
+				setupTestOIDCProvider(t, mock, withTestOIDCClients(config(tc.policy), mock.Ctx.Configuration.IdentityProviders.OIDC.Clients))
+
+				rw := exchange()
+				response := getTestOAuth2ErrorResponse(t, rw)
+
+				assert.Equal(t, tc.status, rw.Code, response)
+
+				if tc.expected == "" {
+					assert.NotEmpty(t, response["access_token"])
+				} else {
+					assert.Equal(t, tc.expected, response["error"])
+					assert.NotContains(t, response, "access_token")
+				}
+			})
+		}
+	}
+}
+
+func withTestOIDCClients(config *schema.IdentityProvidersOpenIDConnect, clients []schema.IdentityProvidersOpenIDConnectClient) *schema.IdentityProvidersOpenIDConnect {
+	config.Clients = clients
+
+	return config
+}
+
+func setupTestOAuth2TokenUserAuthorizationCode(t *testing.T, mock *mocks.MockAutheliaCtx, config func(policy schema.IdentityProvidersOpenIDConnectPolicy) *schema.IdentityProvidersOpenIDConnect) func() *httptest.ResponseRecorder {
+	t.Helper()
+
+	client := newTestOIDCAuthorizationCodeClient(t)
+	client.ConsentMode = "implicit"
+	client.AuthorizationPolicy = "token_policy"
+
+	setupTestOIDCProvider(t, mock, withTestOIDCClients(config(schema.IdentityProvidersOpenIDConnectPolicy{DefaultPolicy: "one_factor"}), []schema.IdentityProvidersOpenIDConnectClient{client}))
+	setupTestOIDCSessionStore(t, mock)
+	setupTestOIDCConsentStore(t, mock)
+	setupTestOIDCSubjectStore(t, mock)
+	setupTestOIDCUserDetails(t, mock)
+
+	code := mustGetTestOIDCAuthorizationCode(t, mock, newTestOIDCAuthorizationValues())
+
+	return func() *httptest.ResponseRecorder {
+		rw, r := newTestOAuth2Request(t, fasthttp.MethodPost, testOIDCTokenEndpoint, url.Values{
+			testOIDCFormParameterGrantType:    []string{oidc.GrantTypeAuthorizationCode},
+			oidc.FormParameterClientID:        []string{testOIDCAuthorizationCodeID},
+			testOIDCFormParameterClientSecret: []string{testOIDCClientSecretValue},
+			testOIDCFormParameterCode:         []string{code},
+			oidc.FormParameterRedirectURI:     []string{testOIDCRedirectURI},
 		})
+
+		OAuth2TokenPOST(mock.Ctx, rw, r)
+
+		return rw
+	}
+}
+
+func setupTestOAuth2TokenUserRefreshToken(t *testing.T, mock *mocks.MockAutheliaCtx, config func(policy schema.IdentityProvidersOpenIDConnectPolicy) *schema.IdentityProvidersOpenIDConnect) func() *httptest.ResponseRecorder {
+	t.Helper()
+
+	client := newTestOIDCAuthorizationCodeClient(t)
+	client.ConsentMode = "explicit"
+	client.AuthorizationPolicy = "token_policy"
+	client.GrantTypes = []string{oidc.GrantTypeAuthorizationCode, oidc.GrantTypeRefreshToken}
+	client.Scopes = []string{oidc.ScopeOpenID, oidc.ScopeProfile, oidc.ScopeOfflineAccess}
+
+	setupTestOIDCProvider(t, mock, withTestOIDCClients(config(schema.IdentityProvidersOpenIDConnectPolicy{DefaultPolicy: "one_factor"}), []schema.IdentityProvidersOpenIDConnectClient{client}))
+	setupTestOIDCSessionStore(t, mock)
+	setupTestOIDCSubjectStore(t, mock)
+	setupTestOIDCUserDetails(t, mock)
+
+	mock.StorageMock.EXPECT().
+		LoadOAuth2RefreshTokenSessionAccessSignature(gomock.Any(), gomock.Any()).
+		AnyTimes().
+		Return("", nil)
+
+	subject := mustGetTestOIDCSubject(t, mock, testOIDCAuthorizationCodeID)
+
+	values := newTestOIDCAuthorizationValues()
+	values.Set(oidc.FormParameterScope, strings.Join([]string{oidc.ScopeOpenID, oidc.ScopeOfflineAccess}, " "))
+
+	consent := newTestOIDCConsentSession(t, mock, subject)
+	consent.Form = values.Encode()
+	consent.Authorized = true
+	consent.RequestedScopes = model.StringSlicePipeDelimited{oidc.ScopeOpenID, oidc.ScopeOfflineAccess}
+	consent.GrantedScopes = model.StringSlicePipeDelimited{oidc.ScopeOpenID, oidc.ScopeOfflineAccess}
+	consent.RespondedAt = sql.NullTime{Time: mock.Ctx.GetClock().Now(), Valid: true}
+
+	mock.StorageMock.EXPECT().
+		LoadOAuth2ConsentSessionByChallengeID(gomock.Any(), consent.ChallengeID).
+		AnyTimes().
+		Return(consent, nil)
+
+	mock.StorageMock.EXPECT().
+		SaveOAuth2ConsentSessionGranted(gomock.Any(), consent.ID).
+		AnyTimes().
+		Return(nil)
+
+	mock.Ctx.Request.SetRequestURI(testOIDCAuthorizationEndpoint + "?consent_id=" + consent.ChallengeID.String())
+
+	rwa, ra := newTestOAuth2Request(t, fasthttp.MethodGet, testOIDCAuthorizationEndpoint, values)
+
+	OAuth2AuthorizationGET(mock.Ctx, rwa, ra)
+
+	require.Equal(t, http.StatusSeeOther, rwa.Code)
+
+	location, err := url.Parse(rwa.Header().Get(fasthttp.HeaderLocation))
+
+	require.NoError(t, err)
+	require.Empty(t, location.Query().Get("error"), location.Query().Get("error_description"))
+
+	rwc, rc := newTestOAuth2Request(t, fasthttp.MethodPost, testOIDCTokenEndpoint, url.Values{
+		testOIDCFormParameterGrantType:    []string{oidc.GrantTypeAuthorizationCode},
+		oidc.FormParameterClientID:        []string{testOIDCAuthorizationCodeID},
+		testOIDCFormParameterClientSecret: []string{testOIDCClientSecretValue},
+		testOIDCFormParameterCode:         []string{location.Query().Get(testOIDCFormParameterCode)},
+		oidc.FormParameterRedirectURI:     []string{testOIDCRedirectURI},
+	})
+
+	OAuth2TokenPOST(mock.Ctx, rwc, rc)
+
+	require.Equal(t, http.StatusOK, rwc.Code)
+
+	refreshToken, ok := getTestOAuth2ErrorResponse(t, rwc)["refresh_token"].(string)
+
+	require.True(t, ok)
+
+	return func() *httptest.ResponseRecorder {
+		rw, r := newTestOAuth2Request(t, fasthttp.MethodPost, testOIDCTokenEndpoint, url.Values{
+			testOIDCFormParameterGrantType:    []string{oidc.GrantTypeRefreshToken},
+			oidc.FormParameterClientID:        []string{testOIDCAuthorizationCodeID},
+			testOIDCFormParameterClientSecret: []string{testOIDCClientSecretValue},
+			"refresh_token":                   []string{refreshToken},
+		})
+
+		OAuth2TokenPOST(mock.Ctx, rw, r)
+
+		return rw
+	}
+}
+
+func setupTestOAuth2TokenUserDeviceCode(t *testing.T, mock *mocks.MockAutheliaCtx, config func(policy schema.IdentityProvidersOpenIDConnectPolicy) *schema.IdentityProvidersOpenIDConnect) func() *httptest.ResponseRecorder {
+	t.Helper()
+
+	client := newTestOIDCDeviceCodeClient(t)
+	client.AuthorizationPolicy = "token_policy"
+
+	setupTestOIDCProvider(t, mock, withTestOIDCClients(config(schema.IdentityProvidersOpenIDConnectPolicy{DefaultPolicy: "one_factor"}), []schema.IdentityProvidersOpenIDConnectClient{client}))
+	setupTestOIDCDeviceCodeStore(t, mock)
+	setupTestOIDCSessionStore(t, mock)
+	setupTestOIDCSubjectStore(t, mock)
+	setupTestOIDCUserDetails(t, mock)
+
+	rwd, rd := newTestOAuth2Request(t, fasthttp.MethodPost, testOIDCDeviceAuthorizationEndpoint, url.Values{
+		oidc.FormParameterClientID:        []string{testOIDCDeviceCodeID},
+		testOIDCFormParameterClientSecret: []string{testOIDCClientSecretValue},
+		oidc.FormParameterScope:           []string{oidc.ScopeOpenID},
+	})
+
+	OAuth2DeviceAuthorizationPOST(mock.Ctx, rwd, rd)
+
+	require.Equal(t, http.StatusOK, rwd.Code)
+
+	device := getTestOAuth2ErrorResponse(t, rwd)
+
+	userCode, ok := device[oidc.FormParameterUserCode].(string)
+
+	require.True(t, ok)
+
+	deviceCode, ok := device["device_code"].(string)
+
+	require.True(t, ok)
+
+	consent := newTestOIDCConsentSession(t, mock, mustGetTestOIDCSubject(t, mock, testOIDCDeviceCodeID))
+	consent.ClientID = testOIDCDeviceCodeID
+	consent.GrantedScopes = model.StringSlicePipeDelimited{oidc.ScopeOpenID}
+
+	mustClaimTestOIDCDeviceCodeSession(t, mock, userCode, consent)
+
+	mock.StorageMock.EXPECT().
+		LoadOAuth2ConsentSessionByChallengeID(gomock.Any(), consent.ChallengeID).
+		AnyTimes().
+		Return(consent, nil)
+
+	mock.StorageMock.EXPECT().
+		SaveOAuth2ConsentSessionGranted(gomock.Any(), consent.ID).
+		AnyTimes().
+		Return(nil)
+
+	rwp, rp := newTestOAuth2Request(t, fasthttp.MethodPut, testOIDCDeviceAuthorizationEndpoint, url.Values{
+		oidc.FormParameterUserCode: []string{userCode},
+		oidc.FormParameterFlowID:   []string{consent.ChallengeID.String()},
+	})
+
+	OAuth2DeviceAuthorizationPUT(mock.Ctx, rwp, rp)
+
+	require.Equal(t, http.StatusOK, rwp.Code)
+
+	return func() *httptest.ResponseRecorder {
+		rw, r := newTestOAuth2Request(t, fasthttp.MethodPost, testOIDCTokenEndpoint, url.Values{
+			testOIDCFormParameterGrantType:    []string{oidc.GrantTypeDeviceCode},
+			oidc.FormParameterClientID:        []string{testOIDCDeviceCodeID},
+			testOIDCFormParameterClientSecret: []string{testOIDCClientSecretValue},
+			"device_code":                     []string{deviceCode},
+		})
+
+		OAuth2TokenPOST(mock.Ctx, rw, r)
+
+		return rw
 	}
 }

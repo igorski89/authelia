@@ -332,15 +332,24 @@ func (ctx *CmdCtx) usersSessions() (sessions management.Sessions, err error) {
 		return nil, nil
 	}
 
-	var key []byte
+	var keys session.HMACKeys
 
-	if key, err = ctx.providers.StorageProvider.LoadHMACKey(ctx, "session", sha256.BlockSize); err != nil {
-		return nil, fmt.Errorf("error loading the session key: %w", err)
+	for _, key := range []struct {
+		name  string
+		value *[]byte
+	}{
+		{session.HMACKeyNameSession, &keys.Session},
+		{session.HMACKeyNameSessionAuthz, &keys.SessionAuthz},
+		{session.HMACKeyNameSessionCSRF, &keys.SessionCSRF},
+	} {
+		if *key.value, err = ctx.providers.StorageProvider.LoadHMACKey(ctx, key.name, sha256.BlockSize); err != nil {
+			return nil, fmt.Errorf("error loading the session key '%s': %w", key.name, err)
+		}
 	}
 
 	var provider session.Provider
 
-	if provider, err = session.NewProvider(ctx.config, key, clock.New(), random.New(), storage.NewSessionRepository(ctx.providers.StorageProvider)); err != nil {
+	if provider, err = session.NewProvider(ctx.config, keys, clock.New(), random.New(), storage.NewSessionRepository(ctx.providers.StorageProvider)); err != nil {
 		return nil, fmt.Errorf("error initializing the sessions: %w", err)
 	}
 

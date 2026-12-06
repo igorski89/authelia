@@ -46,6 +46,13 @@ class Client:
         if self.cookies:
             h['Cookie'] = '; '.join(f'{k}={v}' for k, v in self.cookies.items())
 
+        # The portal requires the CSRF token of the session (the value of its __Host-<name>_csrf cookie) in the
+        # X-CSRF-Token header of every state changing request, as the portal's own client sends it.
+        if method not in ('GET', 'HEAD', 'OPTIONS'):
+            for name, value in self.cookies.items():
+                if name.startswith('__Host-') and name.endswith('_csrf') and value:
+                    h.setdefault('X-CSRF-Token', value)
+
         data = None
 
         if body is not None:

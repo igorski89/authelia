@@ -74,9 +74,11 @@ func (c *MetadataDocumentClient) GetTokenExchangePermittedClientIDs() (ids []str
 }
 
 // GetConsentResponseBody returns the consent response body of the client, which also names the host of its document
-// and whether it returns to the user's computer.
-func (c *MetadataDocumentClient) GetConsentResponseBody(session RequesterFormSession, form url.Values, authTime time.Time, disablePreConf bool) (body ConsentGetResponseBody) {
-	body = c.RegisteredClient.GetConsentResponseBody(session, form, authTime, disablePreConf)
+// and whether it returns to the user's computer. It never carries a logo: the document isn't trusted for branding.
+func (c *MetadataDocumentClient) GetConsentResponseBody(session RequesterFormSession, form url.Values, authTime, now time.Time, disablePreConf bool) (body ConsentGetResponseBody) {
+	body = c.RegisteredClient.GetConsentResponseBody(session, form, authTime, now, disablePreConf)
+
+	body.ClientLogoURI = ""
 
 	body.MetadataDocumentHost = c.Host
 	body.Loopback = c.Loopback

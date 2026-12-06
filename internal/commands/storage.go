@@ -40,6 +40,7 @@ func newStorageCmd(ctx *CmdCtx) (cmd *cobra.Command) {
 		newStorageUserCmd(ctx),
 		newStorageBansCmd(ctx),
 		newStorageLogsCmd(ctx),
+		newStorageCleanCmd(ctx),
 	)
 
 	return cmd
@@ -61,6 +62,42 @@ func addStoragePersistentFlags(cmd *cobra.Command) {
 	cmd.PersistentFlags().String(cmdFlagNamePostgreSQLSchema, "public", "the PostgreSQL schema name")
 	cmd.PersistentFlags().String(cmdFlagNamePostgreSQLUsername, "authelia", "the PostgreSQL username")
 	cmd.PersistentFlags().String(cmdFlagNamePostgreSQLPassword, "", "the PostgreSQL password")
+}
+
+func newStorageCleanCmd(ctx *CmdCtx) (cmd *cobra.Command) {
+	cmd = &cobra.Command{
+		Use:     "clean",
+		Short:   cmdAutheliaStorageCleanShort,
+		Long:    cmdAutheliaStorageCleanLong,
+		Example: cmdAutheliaStorageCleanExample,
+		Args:    cobra.NoArgs,
+
+		DisableAutoGenTag: true,
+	}
+
+	cmd.AddCommand(
+		newStorageCleanOAuth2Cmd(ctx),
+	)
+
+	return cmd
+}
+
+func newStorageCleanOAuth2Cmd(ctx *CmdCtx) (cmd *cobra.Command) {
+	cmd = &cobra.Command{
+		Use:     "oauth2",
+		Short:   cmdAutheliaStorageCleanOAuth2Short,
+		Long:    cmdAutheliaStorageCleanOAuth2Long,
+		Example: cmdAutheliaStorageCleanOAuth2Example,
+		RunE:    ctx.StorageCleanOAuth2RunE,
+		Args:    cobra.NoArgs,
+
+		DisableAutoGenTag: true,
+	}
+
+	cmd.Flags().String(cmdFlagNameBefore, "", "only remove sessions which expired and were responded to before this duration ago")
+	cmd.Flags().Bool(cmdFlagNameDryRun, false, "report what would be removed without removing anything")
+
+	return cmd
 }
 
 func newStorageCacheCmd(ctx *CmdCtx) (cmd *cobra.Command) {
@@ -219,6 +256,8 @@ func newStorageEncryptRotateHMACCmd(ctx *CmdCtx) (cmd *cobra.Command) {
 		newStorageEncryptRotateHMACSessionCmd(ctx),
 		newStorageEncryptRotateHMACExternalIdentityLinkCmd(ctx),
 		newStorageEncryptRotateHMACAuthenticationUserCmd(ctx),
+		newStorageEncryptRotateHMACSessionAuthzCmd(ctx),
+		newStorageEncryptRotateHMACSessionCSRFCmd(ctx),
 	)
 
 	return cmd
@@ -281,6 +320,40 @@ func newStorageEncryptRotateHMACSessionCmd(ctx *CmdCtx) (cmd *cobra.Command) {
 		Short:   cmdAutheliaStorageEncryptionRotateHMACSessionShort,
 		Long:    cmdAutheliaStorageEncryptionRotateHMACSessionLong,
 		Example: cmdAutheliaStorageEncryptionRotateHMACSessionExample,
+		RunE:    ctx.StorageSchemaEncryptionRotateRunE,
+		Args:    cobra.NoArgs,
+
+		DisableAutoGenTag: true,
+	}
+
+	cmd.Flags().BoolP(cmdFlagNameForce, "f", false, "force the rotation without confirmation")
+
+	return cmd
+}
+
+func newStorageEncryptRotateHMACSessionAuthzCmd(ctx *CmdCtx) (cmd *cobra.Command) {
+	cmd = &cobra.Command{
+		Use:     "session-authz",
+		Short:   cmdAutheliaStorageEncryptionRotateHMACSessionAuthzShort,
+		Long:    cmdAutheliaStorageEncryptionRotateHMACSessionAuthzLong,
+		Example: cmdAutheliaStorageEncryptionRotateHMACSessionAuthzExample,
+		RunE:    ctx.StorageSchemaEncryptionRotateRunE,
+		Args:    cobra.NoArgs,
+
+		DisableAutoGenTag: true,
+	}
+
+	cmd.Flags().BoolP(cmdFlagNameForce, "f", false, "force the rotation without confirmation")
+
+	return cmd
+}
+
+func newStorageEncryptRotateHMACSessionCSRFCmd(ctx *CmdCtx) (cmd *cobra.Command) {
+	cmd = &cobra.Command{
+		Use:     "session-csrf",
+		Short:   cmdAutheliaStorageEncryptionRotateHMACSessionCSRFShort,
+		Long:    cmdAutheliaStorageEncryptionRotateHMACSessionCSRFLong,
+		Example: cmdAutheliaStorageEncryptionRotateHMACSessionCSRFExample,
 		RunE:    ctx.StorageSchemaEncryptionRotateRunE,
 		Args:    cobra.NoArgs,
 

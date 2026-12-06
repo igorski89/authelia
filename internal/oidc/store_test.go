@@ -49,8 +49,10 @@ func TestOpenIDConnectStore_GetInternalClient(t *testing.T) {
 		},
 	}, nil)
 
+	// An unknown client is not_found as the outermost error, which is how the library tells it may resolve a Client ID
+	// Metadata Document for it; its callers answer it as invalid_client.
 	client, err := s.GetClient(context.Background(), "myinvalidclient")
-	assert.EqualError(t, err, "invalid_client")
+	assert.EqualError(t, err, "not_found")
 	assert.Nil(t, client)
 
 	client, err = s.GetClient(context.Background(), myclient)
@@ -882,6 +884,41 @@ func (s *StoreSuite) TestGetRefreshTokenSessionShouldReturnInactiveWhenRevoked()
 	}
 }
 
+func (s *StoreSuite) TestGetConsumedSessionsShouldReturnNotFound() {
+	sessionData, err := json.Marshal(&oidc.Session{ClientID: "hs256"})
+	s.Require().NoError(err)
+
+	testCases := []struct {
+		name    string
+		active  bool
+		revoked bool
+	}{
+		{"ShouldReturnNotFoundWhenInactive", false, false},
+		{"ShouldReturnNotFoundWhenRevoked", true, true},
+		{"ShouldReturnNotFoundWhenInactiveAndRevoked", false, true},
+	}
+
+	for _, tc := range testCases {
+		s.T().Run(tc.name, func(t *testing.T) {
+			s.mock.EXPECT().LoadOAuth2Session(s.ctx, storage.OAuth2SessionTypePKCEChallenge, abc).
+				Return(&model.OAuth2Session{RequestID: abc, ClientID: "hs256", Session: sessionData, Active: tc.active, Revoked: tc.revoked}, nil)
+
+			r, err := s.store.GetPKCERequestSession(s.ctx, abc, &oidc.Session{})
+
+			assert.Nil(t, r)
+			assert.ErrorIs(t, err, oauthelia2.ErrNotFound)
+
+			s.mock.EXPECT().LoadOAuth2Session(s.ctx, storage.OAuth2SessionTypeOpenIDConnect, abc).
+				Return(&model.OAuth2Session{RequestID: abc, ClientID: "hs256", Session: sessionData, Active: tc.active, Revoked: tc.revoked}, nil)
+
+			r, err = s.store.GetOpenIDConnectSession(s.ctx, abc, &oauthelia2.Request{Session: &oidc.Session{}})
+
+			assert.Nil(t, r)
+			assert.ErrorIs(t, err, oauthelia2.ErrNotFound)
+		})
+	}
+}
+
 func (s *StoreSuite) TestGetSessions() {
 	challenge := model.MustNullUUID(model.NewRandomNullUUID())
 	session := &oidc.Session{
@@ -956,7 +993,8 @@ func (s *StoreSuite) TestGetSessions() {
 
 	r, err = s.store.GetAuthorizeCodeSession(s.ctx, "ac_badclient", &oidc.Session{})
 	s.Nil(r)
-	s.EqualError(err, "error occurred while mapping OAuth 2.0 Session back to a Request while trying to lookup the registered client: invalid_client")
+	s.EqualError(err, "not_found")
+	s.ErrorIs(err, oauthelia2.ErrNotFound)
 
 	r, err = s.store.GetAccessTokenSession(s.ctx, "at", &oidc.Session{})
 	s.NotNil(r)
