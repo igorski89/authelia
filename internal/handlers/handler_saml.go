@@ -71,8 +71,10 @@ func SAMLSSO(ctx *middlewares.AutheliaCtx, rw http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	// Only a request which keeps a pending request counts against the rate limit (samlLoginRedirect), so a page which
-	// makes browsers send requests can't use up the limit of their address for users who are logged in.
+	// Only a request which keeps a pending request counts against the rate limit (samlLoginRedirect). The portal cookie is
+	// host only and always strict (upstream #13800), so a request from a service provider's site, by either binding,
+	// arrives without it and keeps one, also for a user who is logged in: one single sign-on counts once (the resume is
+	// exempt), and a page which makes browsers send requests can use up the limit of their address.
 	ctx.SetUserValue(middlewares.UserValueRateLimitExempt, true)
 
 	// A pending request is kept for each anonymous request, so its size is bounded before anything else: the body, as

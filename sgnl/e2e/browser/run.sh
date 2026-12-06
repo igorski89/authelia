@@ -4,8 +4,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Builds the image for this machine's platform, starts it with TLS on 127.0.0.1:9091, and drives the invite and
-# passkey flow, then SAML single sign-on with a passkey against a local service provider, in a headless Chrome (which
-# must be installed) with a virtual authenticator.
+# passkey flow, then SAML single sign-on with a passkey against a local service provider, then OpenID Connect logins and
+# single sign-on (oidc_passkey.mjs), in a headless Chrome (which must be installed) with a virtual authenticator.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -40,4 +40,4 @@ curl -sfk -H 'X-Forwarded-Proto: https' --resolve id.example.com:9091:127.0.0.1 
 sp=$!
 
 (cd "${here}" && npm install --silent > /dev/null && node invite_passkey.mjs "${dir}/data/notif.txt" \
-  && node saml_passkey.mjs "${dir}/data/notif.txt")
+  && node saml_passkey.mjs "${dir}/data/notif.txt" && node oidc_passkey.mjs "${dir}/data/notif.txt")

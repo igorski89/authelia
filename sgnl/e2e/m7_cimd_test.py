@@ -218,6 +218,24 @@ _, _, location = authorize(ORIGIN + '/big.json')
 check('an oversized document is refused', refused(location), location)
 _, _, location = authorize(ORIGIN + '/wrong-id.json')
 check('a document naming another client_id is refused', refused(location), location)
+# A denied consent isn't redirected to a client of a document (the library since v0.4.6, RFC 9700 Section 4.11.2): the
+# user sees the portal's error, and the client gets no access_denied. A registered client still gets it (browser e2e).
+denier = Client()
+denier.req('POST', '/api/firstfactor', {'username': 'cimduser', 'password': 'a-long-password-x'})
+_, headers, _ = denier.req('GET', '/api/oidc/authorization?' + urllib.parse.urlencode({
+    'client_id': CLAUDE, 'response_type': 'code', 'redirect_uri': REDIRECT, 'scope': 'openid', 'state': 'deny-state',
+    'code_challenge': base64.urlsafe_b64encode(hashlib.sha256(b'v' * 50).digest()).rstrip(b'=').decode(), 'code_challenge_method': 'S256'}))
+flow = urllib.parse.parse_qs(urllib.parse.urlparse(headers.get('Location', '')).query).get('flow_id', [''])[0]
+denier.req('GET', '/api/oidc/consent?flow_id=' + flow)
+st, _, body = denier.req('POST', '/api/oidc/consent', {'flow_id': flow, 'client_id': CLAUDE, 'consent': False, 'pre_configure': False})
+answered = json.loads(body).get('status') == 'OK' if body.startswith('{') else False
+denied = (json.loads(body).get('data') or {}).get('redirect_uri', '') if answered else ''
+if denied.startswith('https://'):
+    _, headers, _ = denier.req('GET', urllib.parse.urlparse(denied).path[len(BASE):] + '?' + urllib.parse.urlparse(denied).query)
+    denied = headers.get('Location', denied)
+check('consent denied: the denial of a document client is accepted', flow and answered, f'{flow} {st} {body[:200]}')
+check('consent denied: a client of a document gets no redirect with access_denied', answered and not denied.startswith(REDIRECT), denied[:200])
+
 _, _, location = authorize(CLAUDE, redirect_uri='http://127.0.0.1:47621/other')
 check('a redirect URI not in the document (another path) is refused', refused(location), location)
 _, _, location = authorize(CLAUDE, redirect_uri='http://127.0.0.1:40000/callback', consent=False)

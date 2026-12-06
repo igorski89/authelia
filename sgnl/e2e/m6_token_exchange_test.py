@@ -185,7 +185,10 @@ st, exchanged = exchange(login_token)
 token = exchanged.get('access_token', '')
 check('enabled again: a new login is exchanged', st == 200 and token, f'{st} {exchanged}')
 
-# A logout ends the exchanged token, and the login token can't be exchanged any more.
+# A logout ends the exchanged token, and the login token can't be exchanged any more. The same token is accepted at
+# userinfo before the logout, so the refusal after it is the logout's.
+st, _, _ = Client().req('GET', '/api/oidc/userinfo', None, {'Authorization': f'Bearer {token}'})
+check('before the logout: userinfo accepts the exchanged token', st == 200, st)
 api.req('POST', '/api/admin/users/mcpuser/logout', None, A)
 check('after a logout: the exchanged token is inactive', introspect('mcp-gateway', token) is False)
 st, _, body = Client().req('GET', '/api/oidc/userinfo', None, {'Authorization': f'Bearer {token}'})

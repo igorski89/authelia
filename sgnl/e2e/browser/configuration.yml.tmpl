@@ -51,6 +51,28 @@ identity_providers:
     jwks:
       - key: {{ secret "/config/jwk.pem" | mindent 10 "|" | msquote }}
     clients:
+      # A public client with a loopback redirect, as an MCP client such as Claude Code (oidc_passkey.mjs).
+      - client_id: 'loopback-app'
+        public: true
+        redirect_uris: ['http://127.0.0.1:47621/callback']
+        scopes: ['openid', 'profile', 'email', 'groups', 'offline_access']
+        grant_types: ['authorization_code', 'refresh_token']
+        response_types: ['code']
+        require_pkce: true
+        pkce_challenge_method: 'S256'
+        token_endpoint_auth_method: 'none'
+        consent_mode: 'explicit'
+        authorization_policy: 'two_factor'
+      # An app the user signs in to without a consent screen, for single sign-on with an existing session.
+      - client_id: 'sso-app'
+        client_secret: '$pbkdf2-sha512$310000$c8p78n7pUMln0jzvd4aK4Q$JNRBzwAo0ek5qKn50cFzzvE9RXV88h1wJn5KGiHrD0YKtZaR/nCb2CJPOsKaPK0hjf.9yHxzQGZziziccp6Yng'
+        redirect_uris: ['https://app.example.com/cb']
+        scopes: ['openid', 'profile', 'email', 'groups']
+        grant_types: ['authorization_code']
+        response_types: ['code']
+        token_endpoint_auth_method: 'client_secret_basic'
+        consent_mode: 'implicit'
+        authorization_policy: 'two_factor'
       - client_id: 'agent'
         client_secret: '$pbkdf2-sha512$310000$c8p78n7pUMln0jzvd4aK4Q$JNRBzwAo0ek5qKn50cFzzvE9RXV88h1wJn5KGiHrD0YKtZaR/nCb2CJPOsKaPK0hjf.9yHxzQGZziziccp6Yng'
         grant_types: ['client_credentials']
