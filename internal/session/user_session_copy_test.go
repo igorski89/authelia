@@ -167,3 +167,13 @@ func assertNoSharedSlice(t *testing.T, path string, original, copied reflect.Val
 		assertNoSharedReferences(t, fmt.Sprintf("%s[%d]", path, i), original.Index(i), copied.Index(i))
 	}
 }
+
+func TestUserSessionDeepCopyShouldIsolateTheAccountSetupUsername(t *testing.T) {
+	username := "invited"
+	original := UserSession{AccountSetupUsername: &username}
+
+	copied := original.deepCopy()
+	*copied.AccountSetupUsername = "mutated"
+
+	assert.Equal(t, "invited", *original.AccountSetupUsername)
+}

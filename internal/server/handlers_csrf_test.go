@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
+	"go.uber.org/mock/gomock"
 
 	"github.com/authelia/authelia/v4/internal/clock"
 	"github.com/authelia/authelia/v4/internal/configuration/schema"
@@ -53,6 +54,8 @@ func TestHandlerRouterShouldRequireCSRFTokenForEveryStateChangingAPIRoute(t *tes
 			},
 		},
 		AuthenticationBackend: schema.AuthenticationBackend{
+			// The database backend registers the administration API and the invite (account setup) routes.
+			Database: &schema.AuthenticationBackendDatabase{Password: schema.DefaultPasswordConfig},
 			ExternalIdentity: &schema.AuthenticationBackendExternalIdentity{
 				Providers: []schema.AuthenticationBackendExternalIdentityProvider{
 					{ID: "example", Name: "Example", Issuer: "https://op.example.com"},
@@ -72,6 +75,7 @@ func TestHandlerRouterShouldRequireCSRFTokenForEveryStateChangingAPIRoute(t *tes
 	providers.Templates = provider
 	providers.Clock = clock.New()
 	providers.OpenIDConnect = oidc.NewOpenIDConnectProvider(config, nil, provider)
+	providers.StorageProvider = mocks.NewMockStorage(gomock.NewController(t))
 
 	providers.Session, err = mocks.NewSessionProvider(config, providers.Clock, providers.Random)
 	require.NoError(t, err)
@@ -93,6 +97,19 @@ func TestHandlerRouterShouldRequireCSRFTokenForEveryStateChangingAPIRoute(t *tes
 		"POST /api/oidc/revocation":                   true,
 		"POST /api/oidc/token":                        true,
 		"POST /api/oidc/userinfo":                     true,
+
+		// The administration API authenticates with bearer tokens only and never reads a cookie.
+		"POST /api/admin/users":                             true,
+		"PATCH /api/admin/users/{username}":                 true,
+		"DELETE /api/admin/users/{username}":                true,
+		"PUT /api/admin/users/{username}/password":          true,
+		"DELETE /api/admin/users/{username}/password":       true,
+		"POST /api/admin/users/{username}/logout":           true,
+		"POST /api/admin/users/{username}/invite":           true,
+		"PUT /api/admin/users/{username}/groups/{group}":    true,
+		"DELETE /api/admin/users/{username}/groups/{group}": true,
+		"POST /api/admin/groups":                            true,
+		"DELETE /api/admin/groups/{group}":                  true,
 	}
 
 	hooks := logrus.StandardLogger().ReplaceHooks(make(logrus.LevelHooks))

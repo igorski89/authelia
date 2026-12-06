@@ -22,6 +22,10 @@ func (s UserSession) deepCopy() (session UserSession) {
 		session.PasswordResetUsername = new(*s.PasswordResetUsername)
 	}
 
+	if s.AccountSetupUsername != nil {
+		session.AccountSetupUsername = new(*s.AccountSetupUsername)
+	}
+
 	if s.PasswordChangeRequiredUsername != nil {
 		session.PasswordChangeRequiredUsername = new(*s.PasswordChangeRequiredUsername)
 	}
