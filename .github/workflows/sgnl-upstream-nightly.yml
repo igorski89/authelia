@@ -3,20 +3,58 @@
 # SPDX-License-Identifier: Apache-2.0
 
 ---
-# Merges upstream master into the fork's master in the runner (never pushed) and runs the full fork CI on the result,
-# so upstream drift and merge conflicts show up daily instead of at the weekly sync.
-name: 'SGNL upstream drift (nightly)'
+# Weekly upstream drift check. Merges upstream master into the fork's master in the runner (never pushed).
+# - A merge conflict isn't a failure: the run stays green and its summary lists the conflicting files (the next sync has
+#   that work; a daily red run, and its mail, only repeated what was already known).
+# - A clean merge runs the full fork CI on the result; a failing test there turns the run red, which is news.
+name: 'SGNL upstream drift (weekly)'
 
 on:
   schedule:
-    - cron: '17 3 * * *'
+    - cron: '17 3 * * 1'
   workflow_dispatch: {}
 
 permissions:
   contents: 'read'
 
 jobs:
+  merge-check:
+    name: 'Does upstream master merge cleanly?'
+    runs-on: 'ubuntu-latest'
+    outputs:
+      clean: '${{ steps.merge.outputs.clean }}'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: 'merge'
+        name: 'Merge upstream master (local only)'
+        shell: 'bash'
+        run: |
+          git config user.name 'sgnl-ci'
+          git config user.email 'sgnl-ci@users.noreply.github.com'
+          git fetch --no-tags https://github.com/authelia/authelia.git master
+          upstream=$(git rev-parse FETCH_HEAD)
+          if git merge --no-edit FETCH_HEAD >/dev/null; then
+            echo 'clean=true' >> "$GITHUB_OUTPUT"
+            echo "Upstream master \`${upstream}\` merges cleanly; the fork's CI runs on the result." >> "$GITHUB_STEP_SUMMARY"
+          else
+            files=$(git diff --name-only --diff-filter=U)
+            echo 'clean=false' >> "$GITHUB_OUTPUT"
+            echo "::warning::upstream master conflicts in $(echo "$files" | wc -l) files; the next sync has that work"
+            {
+              echo "### Upstream master \`${upstream}\` conflicts in $(echo "$files" | wc -l) files"
+              echo
+              echo 'The next sync resolves them; the CI is skipped as it can only run on a clean merge.'
+              echo
+              echo "$files" | sed 's/^/- `/; s/$/`/'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   ci-on-merged-upstream:
+    needs: 'merge-check'
+    if: needs.merge-check.outputs.clean == 'true'
     uses: ./.github/workflows/sgnl-ci.yml
     with:
       merge_upstream: true

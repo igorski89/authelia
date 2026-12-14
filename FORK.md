@@ -32,8 +32,8 @@ Decided by igor on 2026-11-23. They replace the earlier "thin seams" approach.
      upstream migrations, renumber ours after them.
    - After cutover: fork numbers are frozen, and incoming upstream migrations are renumbered after ours (with a
      check that they still apply).
-   - Upstream's contiguity test (`internal/storage/migrations_test.go`) turns the nightly drift check red on a
-     collision.
+   - Upstream's contiguity test (`internal/storage/migrations_test.go`) turns the weekly drift check red on a
+     collision (new migration files merge without a text conflict, so the CI runs and the test fails).
    - **Cutover freeze (agreed with sgnl-01, 2026-11-24):** only announced fixes are released until M5, and upstream
      syncs wait until after it. The cutover ran on `v4.40.0-sgnl.10` (2026-11-24, live from about 10:00Z). It turned up
      one fix, released as `sgnl.11`: Stripe signs its requests but doesn't publish its signing certificate, so its
@@ -115,8 +115,10 @@ Planned work that isn't started yet.
   then manages users and groups with the CLI on both (`sgnl/ci-storage-engines.sh`; upstream's unit tests only execute
   the SQLite SQL). It also runs the end-to-end tests (`sgnl/e2e/run.sh`) against a live instance. It also builds the linux/amd64 image. It mirrors what upstream's Buildkite pipeline runs
   (`authelia-scripts ci`, `.buildkite/steps/lint.sh`).
-- Nightly drift check: `.github/workflows/sgnl-upstream-nightly.yml` merges upstream `master` into the fork's `master` inside the
-  runner (never pushed) and runs the same CI. A red run means the next sync has work.
+- Weekly drift check (Mondays; igor, 2026-12-14, after daily red runs mailed him for weeks): `.github/workflows/sgnl-upstream-nightly.yml`
+  (file name kept) merges upstream `master` into the fork's `master` inside the runner (never pushed). A merge conflict
+  leaves the run green with the conflicting files in its summary and a warning (the next sync has that work); a clean
+  merge runs the same CI, and a failing check there turns the run red (and mails).
 - Releases: pushing a tag `v<version>-sgnl.<n>` runs `.github/workflows/sgnl-release.yml`, which runs the CI and then
   publishes the image to `ghcr.io/igorski89/authelia:<tag>` (public, igor 2026-11-23) for linux/amd64 and linux/arm64
   (from `-sgnl.2`, igor 2026-11-23), each built on a native runner and joined into one multi-platform tag. `<version>` is the upstream
@@ -138,7 +140,7 @@ Planned work that isn't started yet.
 
 ## Sync log
 
-Merge upstream `master` into the fork's `master` by hand from time to time (igor, 2026-11-23). Merge, don't rebase. The nightly
+Merge upstream `master` into the fork's `master` by hand from time to time (igor, 2026-11-23). Merge, don't rebase. The weekly
 drift check only reports whether the next merge would pass; it never pushes.
 
 | Date | Upstream commit | Result | Notes |
@@ -274,8 +276,6 @@ mistaken for a deleted user: forward-auth returns an error and keeps the session
 Not covered yet:
 
 - **SGNL's real apps.** The login matrix against SGNL's apps is SGNL-side work and needs a published image.
-- **The merge exercise.** Upstream `master` hasn't moved since the fork point, so the first real merge is still ahead;
-  the nightly drift check will report it.
 - **Upstream's integration suites** (`internal/suites`, Buildkite) are not run by the fork's CI. The unit tests are.
   The token, userinfo, and introspection changes are what those suites would exercise.
 - **JWT access tokens** that an app validates itself stay valid after a disable until they expire. Keep their
