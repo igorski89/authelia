@@ -37,20 +37,21 @@ jobs:
           git fetch --no-tags https://github.com/authelia/authelia.git master
           upstream=$(git rev-parse FETCH_HEAD)
           if git merge --no-edit FETCH_HEAD >/dev/null; then
-            echo 'clean=true' >> "$GITHUB_OUTPUT"
-            echo "Upstream master \`${upstream}\` merges cleanly; the fork's CI runs on the result." >> "$GITHUB_STEP_SUMMARY"
-          else
-            files=$(git diff --name-only --diff-filter=U)
-            echo 'clean=false' >> "$GITHUB_OUTPUT"
-            echo "::warning::upstream master conflicts in $(echo "$files" | wc -l) files; the next sync has that work"
-            {
-              echo "### Upstream master \`${upstream}\` conflicts in $(echo "$files" | wc -l) files"
-              echo
-              echo 'The next sync resolves them; the CI is skipped as it can only run on a clean merge.'
-              echo
-              echo "$files" | sed 's/^/- `/; s/$/`/'
-            } >> "$GITHUB_STEP_SUMMARY"
+          echo 'clean=true' >> "$GITHUB_OUTPUT"
+          echo "Upstream master \`${upstream}\` merges cleanly; CI runs on it." >> "$GITHUB_STEP_SUMMARY"
+          exit 0
           fi
+          files=$(git diff --name-only --diff-filter=U)
+          count=$(echo "$files" | wc -l)
+          echo 'clean=false' >> "$GITHUB_OUTPUT"
+          echo "::warning::upstream master conflicts in ${count} files; the next sync has that work"
+          {
+          echo "### Upstream master \`${upstream}\` conflicts in ${count} files"
+          echo
+          echo 'The next sync resolves them; the CI is skipped as it can only run on a clean merge.'
+          echo
+          echo "$files" | sed 's/^/- `/; s/$/`/'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   ci-on-merged-upstream:
     needs: 'merge-check'
